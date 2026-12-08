@@ -370,12 +370,14 @@ export async function createSearch(userId, body = {}) {
     })
     .select('*')
     .single()
+  console.log("🚀 ~ createSearch ~ data:", data)
   if (error) {
     if (error.code === '23505') {
       throw new CreatorError('A creator search is already running. Wait for it to finish before starting another.', 409)
     }
     throw error
   }
+  console.log('[creators] created search', data.id, 'for user', userId, 'with', keywords.length, 'keywords')
 
   execute(data) // background; outcome lands on the row
   const { key_fingerprint, provider_run_id, user_id, ...visible } = data

@@ -70,6 +70,45 @@ export const env = {
     maxPerKeyword: Math.max(1, Math.min(Number(process.env.CREATORS_MAX_PER_KEYWORD) || 100, 1000)),
   },
 
+  agencyFinder: {
+    // B2B contact database (people + company firmographics + verified email),
+    // filtered by company industry/keywords, seniority, function and location.
+    actorId: process.env.APIFY_AGENCY_FINDER_ACTOR_ID || 'code_crafter~leads-finder',
+    maxPerSearch: Math.max(1, Math.min(Number(process.env.AGENCY_FINDER_MAX_PER_SEARCH) || 500, 5000)),
+  },
+
+  recruiters: {
+    // Live LinkedIn people search + per-profile email search (SMTP-checked).
+    actorId: process.env.APIFY_RECRUITERS_ACTOR_ID || 'harvestapi~linkedin-profile-search',
+    // LinkedIn serves at most 2,500 results per query.
+    maxPerSearch: Math.max(1, Math.min(Number(process.env.RECRUITERS_MAX_PER_SEARCH) || 250, 2500)),
+  },
+
+  apify: {
+    // Dedicated key pools for the company → people flow, each key capped at
+    // keyBudgetUsd per Apify billing cycle (see lib/apify.js, "Budget").
+    companyTokens: (process.env.APIFY_COMPANY_TOKENS || '').split(',').map((t) => t.trim()).filter(Boolean),
+    peopleTokens: (process.env.APIFY_PEOPLE_TOKENS || '').split(',').map((t) => t.trim()).filter(Boolean),
+    keyBudgetUsd: Math.max(0.5, Number(process.env.APIFY_KEY_BUDGET_USD) || 4.5),
+  },
+
+  companySearch: {
+    // Step 1: LinkedIn company search (keyword + location + size + industry).
+    actorId: process.env.APIFY_COMPANY_SEARCH_ACTOR_ID || 'harvestapi~linkedin-company-search',
+    // Step 2: people at the chosen companies (live LinkedIn search + email).
+    peopleActorId: process.env.APIFY_COMPANY_PEOPLE_ACTOR_ID || 'harvestapi~linkedin-profile-search',
+    // LinkedIn serves at most 1,000 companies per query.
+    maxCompanies: Math.max(1, Math.min(Number(process.env.COMPANY_SEARCH_MAX_COMPANIES) || 200, 1000)),
+    maxPerCompany: Math.max(1, Math.min(Number(process.env.COMPANY_SEARCH_MAX_PER_COMPANY) || 10, 50)),
+  },
+
+  pipeline: {
+    // Agency → HR pipeline. Reuses agencyFinder.actorId (agencies) and
+    // recruiters.actorId (people at those agencies).
+    maxAgencies: Math.max(1, Math.min(Number(process.env.AGENCY_PIPELINE_MAX_AGENCIES) || 200, 2000)),
+    maxPerCompany: Math.max(1, Math.min(Number(process.env.AGENCY_PIPELINE_MAX_PER_COMPANY) || 10, 50)),
+  },
+
   agency: {
     // Sub-account limit a newly signed-up agency starts with. Admins change it
     // per agency afterwards (agencies.max_sub_accounts).

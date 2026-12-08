@@ -41,6 +41,7 @@ router.get('/searches', async (req, res, next) => {
    Spends provider credit, so it sits behind the subscription gate. */
 router.post('/searches', requireActiveSubscription, async (req, res, next) => {
   try {
+    console.log('[creators] starting search for user', req.user.id, 'with', req.body)
     res.status(202).json(await createSearch(req.user.id, req.body || {}))
   } catch (err) {
     handle(res, next, err)

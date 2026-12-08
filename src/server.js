@@ -29,6 +29,14 @@ import keepaliveRoutes from './routes/keepalive.js'
 import { resumeRunningSearches } from './services/leads.js'
 import creatorRoutes from './routes/creators.js'
 import { resumeRunningSearches as resumeCreatorSearches } from './services/creators.js'
+import agencyFinderRoutes from './routes/agencyFinder.js'
+import { resumeRunningSearches as resumeAgencyFinderSearches } from './services/agencyFinder.js'
+import recruiterRoutes from './routes/recruiters.js'
+import { resumeRunningSearches as resumeRecruiterSearches } from './services/recruiters.js'
+import agencyPipelineRoutes from './routes/agencyPipeline.js'
+import { resumeRunningPipelines } from './services/agencyPipeline.js'
+import companySearchRoutes from './routes/companySearch.js'
+import { resumeRunningSearches as resumeCompanySearches } from './services/companySearch.js'
 
 const app = express()
 
@@ -66,6 +74,10 @@ app.use('/settings', settingsRoutes)
 app.use('/suppressions', suppressionRoutes)
 app.use('/leads', leadRoutes)
 app.use('/creators', creatorRoutes)
+app.use('/agency-finder', agencyFinderRoutes)
+app.use('/recruiters', recruiterRoutes)
+app.use('/agency-pipeline', agencyPipelineRoutes)
+app.use('/company-search', companySearchRoutes)
 app.use('/agency', agencyRoutes)
 
 app.use((err, _req, res, _next) => {
@@ -79,4 +91,8 @@ app.listen(env.port, () => {
   // it last stopped.
   resumeRunningSearches()
   resumeCreatorSearches()
+  resumeAgencyFinderSearches()
+  resumeRecruiterSearches()
+  resumeRunningPipelines()
+  resumeCompanySearches()
 })
