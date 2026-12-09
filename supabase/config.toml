@@ -11,3 +11,9 @@ project_id = "your-project-id"
 
 [functions.track]
   verify_jwt = false
+
+[functions.domain-send-tick]
+  verify_jwt = false
+
+[functions.resend-webhook]
+  verify_jwt = false

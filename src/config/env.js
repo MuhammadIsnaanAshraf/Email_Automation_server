@@ -37,6 +37,17 @@ export const env = {
   tokenEncryptionKey: required('TOKEN_ENCRYPTION_KEY'),
   sessionTtlDays: Number(process.env.SESSION_TTL_DAYS || 30),
 
+  /* Only used by inbox-placement tests, so a Gmail test email carries the same
+     open pixel / click links a real campaign send does (they affect which tab
+     Gmail picks). Same defaults as the send-tick / track Edge Functions. */
+  tracking: {
+    secret: process.env.TRACKING_SECRET || process.env.TOKEN_ENCRYPTION_KEY || '',
+    baseUrl: (
+      process.env.TRACKING_BASE_URL ||
+      `${String(process.env.SUPABASE_URL || '').replace(/\/+$/, '')}/functions/v1/track`
+    ).replace(/\/+$/, ''),
+  },
+
   sending: {
     // Platform-wide fallback gap between two consecutive emails, in seconds.
     // Used when a campaign carries no explicit frequency AND the account has
@@ -113,6 +124,26 @@ export const env = {
     // Sub-account limit a newly signed-up agency starts with. Admins change it
     // per agency afterwards (agencies.max_sub_accounts).
     defaultMaxSubAccounts: Math.max(0, Math.min(Number(process.env.AGENCY_DEFAULT_MAX_SUB_ACCOUNTS) || 5, 1000)),
+  },
+
+  resend: {
+    // Domain sender (Resend). Optional: with no key / domain the "Domain
+    // Sender" page reports itself not configured and nothing else changes.
+    // The real sends happen in the domain-send-tick Edge Function, which needs
+    // the same RESEND_API_KEY + RESEND_FROM_DOMAIN set as Supabase secrets; the
+    // backend uses the key only for test emails and the domain status check.
+    apiKey: (process.env.RESEND_API_KEY || '').trim(),
+    // The verified sending domain. Every "from" address is <local>@<this>, so
+    // a campaign can never send as any other domain.
+    fromDomain: (process.env.RESEND_FROM_DOMAIN || '').trim().toLowerCase(),
+    defaultFromName: (process.env.RESEND_DEFAULT_FROM_NAME || '').trim(),
+    defaultFromLocal: (process.env.RESEND_DEFAULT_FROM_LOCAL || 'hello').trim().toLowerCase(),
+    defaultReplyTo: (process.env.RESEND_DEFAULT_REPLY_TO || '').trim(),
+    defaultGapSeconds: clampGapSeconds(process.env.DOMAIN_SEND_DEFAULT_GAP_SECONDS, 60),
+    defaultDailyLimit: Math.max(1, Math.min(Number(process.env.DOMAIN_SEND_DEFAULT_DAILY_LIMIT) || 1000, 1_000_000)),
+    get configured() {
+      return Boolean(env.resend.apiKey && env.resend.fromDomain)
+    },
   },
 
   keepalive: {

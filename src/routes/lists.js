@@ -1,10 +1,11 @@
-import { Router } from 'express'
+import express, { Router } from 'express'
 import multer from 'multer'
 import { requireAuth } from '../middleware/supabaseAuth.js'
 import { requireActiveSubscription } from '../middleware/subscription.js'
 import { requireActiveAccount } from '../middleware/accountStatus.js'
 import { SheetParseError } from '../lib/parseSheet.js'
 import { ISSUE_LABELS } from '../lib/validateRecipients.js'
+import { parseRowRange, hasRange } from '../lib/rowRange.js'
 import {
   ListError,
   createDraftFromData,
@@ -57,9 +58,17 @@ function decorate(recipient) {
    POST /lists/upload   { name, recipients, headers, columnMap }
    Accepts JSON with already-parsed and validated rows from the frontend.
    Gated: importing a recipient list is a paid feature. */
-router.post('/upload', requireActiveSubscription, async (req, res, next) => {
+/* This router is mounted BEFORE the app-wide express.json() (see server.js):
+   an uploaded sheet arrives as one JSON body that easily passes the 100kb
+   default (50,000 rows max). Auth runs first (router.use above), so only a
+   signed-in account can make the server read a large body, and only on this
+   route. Every other route below gets the normal parser. */
+const UPLOAD_JSON_LIMIT = '40mb'
+
+router.post('/upload', requireActiveSubscription, express.json({ limit: UPLOAD_JSON_LIMIT }), async (req, res, next) => {
   try {
-    console.log("req.body", req.body)
+    // Summary only: the body is the whole sheet (contact data, up to 40 MB).
+    console.log('[lists] upload:', { rows: Array.isArray(req.body?.recipients) ? req.body.recipients.length : 0 })
     const { name, recipients, headers, columnMap } = req.body
 
     if (!recipients || !Array.isArray(recipients) || recipients.length === 0) {
@@ -109,6 +118,8 @@ router.post('/upload', requireActiveSubscription, async (req, res, next) => {
     next(err)
   }
 })
+
+router.use(express.json())
 
 /* ── List all of the user's lists (paginated) ─────────────────
    GET /lists?search=&sort=created_at&dir=desc&page=1&pageSize=50 */
@@ -160,7 +171,17 @@ router.get('/:id', async (req, res, next) => {
       ? req.query.sort : 'row_number'
     const dir = req.query.dir === 'desc' ? 'desc' : 'asc'
 
-    const { recipients, total } = await getRecipients(list.id, { filter, page, pageSize, search, sort, dir })
+    // Optional spreadsheet-row slice, e.g. ?rowFrom=10&rowTo=40.
+    let range = null
+    try {
+      range = parseRowRange(req.query.rowFrom, req.query.rowTo)
+    } catch (e) {
+      return res.status(422).json({ error: e.message })
+    }
+    const { recipients, total } = await getRecipients(list.id, {
+      filter, page, pageSize, search, sort, dir,
+      range: hasRange(range) ? range : null,
+    })
     res.json({
       list,
       filter,
@@ -235,6 +256,10 @@ router.use((err, _req, res, next) => {
     const msg = err.code === 'LIMIT_FILE_SIZE' ? 'File is too large (max 5 MB).' : err.message
     return res.status(413).json({ error: msg })
   }
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'This sheet is too large to upload in one go (max 40 MB of data). Split it into smaller files.' })
+  }
+  if (err?.type === 'entity.parse.failed') return res.status(400).json({ error: 'The upload was not valid JSON.' })
   if (err instanceof ListError) return res.status(err.status).json({ error: err.message })
   next(err)
 })

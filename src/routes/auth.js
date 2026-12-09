@@ -4,6 +4,7 @@ import { saveConnection, getConnection, toPublicStatus } from '../services/conne
 import { requireAuth } from '../middleware/supabaseAuth.js'
 import { GOOGLE_SCOPES, env } from '../config/env.js'
 import { buildConnectUrl, completeConnect, getAgencySummary, AgencyError } from '../services/agencies.js'
+import { isSeedState, completeSeedConnect } from '../services/placement.js'
 
 const router = Router()
 
@@ -152,6 +153,27 @@ router.post('/reconnect', requireAuth, async (req, res) => {
    (see buildConnectUrl) is what identifies the agency. Always ends in a
    redirect back to the app with the outcome in the query string. */
 router.get('/google/callback', async (req, res) => {
+  /* Seed inboxes for inbox-placement tests share this redirect URI (so no new
+     one has to be registered with Google). Their state is signed with a
+     different key, so the two flows can never be confused. */
+  if (isSeedState(req.query.state)) {
+    let seed
+    try {
+      seed = await completeSeedConnect({ code: req.query.code, state: req.query.state, error: req.query.error })
+    } catch (err) {
+      console.error('[auth/google/callback] seed connect failed:', err)
+      seed = { error: 'internal', message: 'Something went wrong. Please try again.' }
+    }
+    const qs = new URLSearchParams()
+    if (seed.error) {
+      qs.set('seed_error', seed.error)
+      qs.set('message', seed.message || '')
+    } else {
+      qs.set('seed_connected', seed.email)
+    }
+    return res.redirect(`${env.frontendUrl}/placement?${qs.toString()}`)
+  }
+
   let result
   try {
     result = await completeConnect({

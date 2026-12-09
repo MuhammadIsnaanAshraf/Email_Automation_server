@@ -6,6 +6,8 @@ import { getListForUser, getRecipients } from './lists.js'
 import { getTemplateForUser } from './templates.js'
 import { getValidAccessToken } from './connections.js'
 import { partitionSuppressed } from './suppressions.js'
+import { parseRowRange, hasRange, describeRange, applyRowRange } from '../lib/rowRange.js'
+import { ISSUE_LABELS } from '../lib/validateRecipients.js'
 
 export class CampaignError extends Error {
   constructor(message, status = 400) {
@@ -48,6 +50,12 @@ export async function createCampaign(userId, input = {}) {
 
   if (!listId) throw new CampaignError('A recipient list is required.', 422)
 
+  // Optional slice of the sheet: "rows 10 to 40" (spreadsheet row numbers).
+  // No range = the whole list, exactly as before.
+  const range = parseRowRange(input.rowFrom, input.rowTo, (m) => new CampaignError(m, 422))
+  const ranged = hasRange(range)
+  const skipPreviouslySent = input.skipPreviouslySent === true
+
   // Reject a bad time before creating anything, so an unusable timestamp can't
   // leave a stray campaign behind. Also tells us whether this is a real booking
   // or just "now", which is the same as no schedule at all.
@@ -58,6 +66,17 @@ export async function createCampaign(userId, input = {}) {
   if (list.status === 'archived') throw new CampaignError('That list has been archived.', 422)
   if (!list.valid_rows || list.valid_rows < 1) {
     throw new CampaignError('That list has no valid recipients to send to.', 422)
+  }
+
+  let totalRecipients = list.valid_rows
+  if (ranged) {
+    const { count, error: countErr } = await applyRowRange(
+      supabase.from('recipients').select('id', { count: 'exact', head: true }).eq('list_id', listId).eq('is_valid', true),
+      range
+    )
+    if (countErr) throw countErr
+    if (!count) throw new CampaignError(`There are no valid recipients in ${describeRange(range)} of that list.`, 422)
+    totalRecipients = count
   }
 
   // Resolve the content: explicit fields win, else fall back to the template.
@@ -77,7 +96,7 @@ export async function createCampaign(userId, input = {}) {
 
   const name =
     String(input.name || '').trim() ||
-    `${template?.name || 'Campaign'} → ${list.name}`
+    `${template?.name || 'Campaign'} → ${list.name}${ranged ? ` (${describeRange(range)})` : ''}`
 
   // Always born a draft. scheduleCampaign below is what promotes it, and only
   // once the outbox actually exists to back the promise.
@@ -93,12 +112,16 @@ export async function createCampaign(userId, input = {}) {
       subject,
       body,
       variables: extractVariables(subject, body),
-      total_recipients: list.valid_rows,
+      total_recipients: totalRecipients,
       status,
       scheduled_at: null,
       frequency: frequency && typeof frequency === 'object' ? frequency : {},
       track_opens: input.trackOpens !== false,
       track_clicks: input.trackClicks !== false,
+      // Only written when used, so creating a plain campaign never depends on
+      // these newer columns (20240129000000_gmail_row_ranges.sql).
+      ...(ranged ? { row_from: range.from, row_to: range.to } : {}),
+      ...(skipPreviouslySent ? { skip_previously_sent: true } : {}),
     })
     .select()
     .single()
@@ -107,7 +130,12 @@ export async function createCampaign(userId, input = {}) {
   if (!wantsSchedule) return data
 
   try {
-    const { campaign } = await scheduleCampaign(userId, data.id, { startAt: scheduledAt, frequency })
+    const { campaign } = await scheduleCampaign(userId, data.id, {
+      startAt: scheduledAt,
+      frequency,
+      // What the user reviewed on screen; scheduling refuses if it changed.
+      expectedCount: input.expectedCount,
+    })
     return campaign
   } catch (err) {
     // Undo the create so the user retries a clean form instead of collecting
@@ -175,7 +203,10 @@ export async function getCampaignRecipients(userId, campaignId, { page = 1, page
   const campaign = await getCampaignForUser(userId, campaignId)
   if (!campaign) throw new CampaignError('Campaign not found.', 404)
   if (!campaign.list_id) return { campaign, recipients: [], total: 0 }
-  const { recipients, total } = await getRecipients(campaign.list_id, { filter: 'valid', page, pageSize })
+  const range = { from: campaign.row_from ?? null, to: campaign.row_to ?? null }
+  const { recipients, total } = await getRecipients(campaign.list_id, {
+    filter: 'valid', page, pageSize, range: hasRange(range) ? range : null,
+  })
   return { campaign, recipients, total }
 }
 
@@ -342,11 +373,11 @@ export function resolveSendInterval({ optsFrequency, campaignFrequency, userGapS
 
 /* Page through every VALID recipient of a list (the ones that actually get
    emailed — invalid rows were flagged in Module 2 and are skipped here). */
-async function loadAllValidRecipients(listId) {
+async function loadAllValidRecipients(listId, range = null) {
   const pageSize = 1000
   const all = []
   for (let page = 1; ; page++) {
-    const { recipients } = await getRecipients(listId, { filter: 'valid', page, pageSize })
+    const { recipients } = await getRecipients(listId, { filter: 'valid', page, pageSize, range })
     all.push(...recipients)
     if (recipients.length < pageSize) break
   }
@@ -412,9 +443,35 @@ export async function scheduleCampaign(userId, campaignId, opts = {}) {
     }
   }
 
-  const allRecipients = await loadAllValidRecipients(campaign.list_id)
+  // The campaign's own slice of the list ("rows 10 to 40"), if it has one.
+  // Campaigns without one (row_from/row_to null or not present) send the
+  // whole list, as they always did.
+  const range = { from: campaign.row_from ?? null, to: campaign.row_to ?? null }
+  const ranged = hasRange(range)
+  let allRecipients = await loadAllValidRecipients(campaign.list_id, ranged ? range : null)
   if (allRecipients.length === 0) {
-    throw new CampaignError('That list has no valid recipients to send to.', 422)
+    throw new CampaignError(
+      ranged
+        ? `There are no valid recipients in ${describeRange(range)} of that list.`
+        : 'That list has no valid recipients to send to.',
+      422
+    )
+  }
+
+  // Leave out rows another campaign of this list already emailed or has
+  // queued — only when the campaign asked for it.
+  let previouslySentCount = 0
+  if (campaign.skip_previously_sent) {
+    const history = await loadListHistory(userId, campaign.list_id, { excludeCampaignId: campaignId })
+    const before = allRecipients.length
+    allRecipients = allRecipients.filter((r) => !history.byRecipient.has(r.id))
+    previouslySentCount = before - allRecipients.length
+    if (allRecipients.length === 0) {
+      throw new CampaignError(
+        `Everyone in ${describeRange(range)} was already emailed (or is queued) by another campaign of this list.`,
+        422
+      )
+    }
   }
 
   /* Drop addresses on the account's do-not-send list before the timeline is
@@ -428,6 +485,15 @@ export async function scheduleCampaign(userId, campaignId, opts = {}) {
      was suppressed, or an address suppressed tomorrow by a bounce that hasn't
      arrived yet, is still caught by the queue. */
   const { mailable: recipients, suppressed } = await partitionSuppressed(userId, allRecipients)
+  // The user approved a specific number of emails on screen. If anything
+  // changed since (an address was suppressed, another campaign took rows),
+  // stop before booking a different set than the one they saw.
+  if (opts.expectedCount != null && opts.expectedCount !== '' && Number(opts.expectedCount) !== recipients.length) {
+    throw new CampaignError(
+      `The selection changed since you reviewed it (${opts.expectedCount} → ${recipients.length} emails). Review it again.`,
+      409
+    )
+  }
   if (recipients.length === 0) {
     throw new CampaignError(
       suppressed.length
@@ -536,10 +602,145 @@ export async function scheduleCampaign(userId, campaignId, opts = {}) {
     // "scheduled 480 of 500 — 20 previously bounced" instead of quietly
     // shrinking the campaign.
     suppressedCount: suppressed.length,
+    previouslySentCount,
     suppressedSample: suppressed.slice(0, 20).map((r) => ({
       email: r.email,
       reason: r.suppressionReason,
     })),
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
+// Row ranges — history + preflight
+// ─────────────────────────────────────────────────────────────
+
+const HISTORY_CHUNK = 1000
+
+/* What earlier campaigns of this list already did: recipient id → 'sent' |
+   'queued'. Canceled / failed / skipped sends don't count — nobody received
+   those. `excludeCampaignId` leaves out the campaign being (re)scheduled. */
+export async function loadListHistory(userId, listId, { excludeCampaignId = null } = {}) {
+  const byRecipient = new Map()
+  let maxEmailedRow = null
+  let q = supabase.from('campaigns').select('id').eq('user_id', userId).eq('list_id', listId)
+  if (excludeCampaignId) q = q.neq('id', excludeCampaignId)
+  const { data: campaigns, error } = await q
+  if (error) throw error
+  const ids = (campaigns || []).map((c) => c.id)
+  if (!ids.length) return { byRecipient, emailedCount: 0, queuedCount: 0, maxEmailedRow }
+
+  for (let from = 0; ; from += HISTORY_CHUNK) {
+    const { data, error: sErr } = await supabase
+      .from('campaign_sends')
+      .select('recipient_id, status, recipient:recipients(sheet_row)')
+      .in('campaign_id', ids)
+      .in('status', ['sent', 'scheduled', 'sending'])
+      .not('recipient_id', 'is', null)
+      .order('id', { ascending: true })
+      .range(from, from + HISTORY_CHUNK - 1)
+    if (sErr) throw sErr
+    for (const s of data || []) {
+      const state = s.status === 'sent' ? 'sent' : 'queued'
+      if (byRecipient.get(s.recipient_id) !== 'sent') byRecipient.set(s.recipient_id, state)
+      const row = s.recipient?.sheet_row
+      if (row != null && (maxEmailedRow == null || row > maxEmailedRow)) maxEmailedRow = row
+    }
+    if (!data || data.length < HISTORY_CHUNK) break
+  }
+  let emailedCount = 0
+  let queuedCount = 0
+  for (const v of byRecipient.values()) v === 'sent' ? emailedCount++ : queuedCount++
+  return { byRecipient, emailedCount, queuedCount, maxEmailedRow }
+}
+
+const SELECTION_CAP = 5000
+
+/* Before creating a campaign: exactly which rows of the list are selected and
+   what will happen to each one — will send / invalid / suppressed / already
+   emailed. Nothing is written. */
+export async function preflightCampaign(userId, input = {}) {
+  const list = await getListForUser(userId, input.listId)
+  if (!list) throw new CampaignError('Recipient list not found.', 404)
+  const range = parseRowRange(input.rowFrom, input.rowTo, (m) => new CampaignError(m, 422))
+  const skipPreviouslySent = input.skipPreviouslySent === true
+
+  const inRange = []
+  for (let from = 0; ; from += HISTORY_CHUNK) {
+    const { data, error } = await applyRowRange(
+      supabase
+        .from('recipients')
+        .select('id, row_number, sheet_row, email, name, is_valid, errors')
+        .eq('list_id', list.id),
+      range
+    )
+      .order('row_number', { ascending: true })
+      .range(from, from + HISTORY_CHUNK - 1)
+    if (error) throw error
+    inRange.push(...(data || []))
+    if (!data || data.length < HISTORY_CHUNK) break
+  }
+
+  const bound = async (ascending) => {
+    const { data } = await supabase
+      .from('recipients')
+      .select('sheet_row')
+      .eq('list_id', list.id)
+      .not('sheet_row', 'is', null)
+      .order('sheet_row', { ascending })
+      .limit(1)
+      .maybeSingle()
+    return data?.sheet_row ?? null
+  }
+  const [firstRow, lastRow, history] = await Promise.all([bound(true), bound(false), loadListHistory(userId, list.id)])
+
+  if (inRange.length === 0) {
+    const span = firstRow != null ? ` This list has rows ${firstRow}–${lastRow}.` : ''
+    throw new CampaignError(`There are no rows in ${describeRange(range)}.${span}`, 422)
+  }
+
+  const valid = inRange.filter((r) => r.is_valid)
+  const candidates = skipPreviouslySent ? valid.filter((r) => !history.byRecipient.has(r.id)) : valid
+  const { suppressed } = await partitionSuppressed(userId, candidates)
+  const suppressedById = new Map(suppressed.map((r) => [r.id, r.suppressionReason]))
+
+  const rowOf = (r) => r.sheet_row ?? r.row_number
+  const selection = inRange.map((r) => {
+    const base = { row: rowOf(r), email: r.email, name: r.name }
+    if (!r.is_valid) return { ...base, state: 'invalid', note: ISSUE_LABELS[r.errors?.[0]] || 'Invalid email' }
+    const prior = history.byRecipient.get(r.id)
+    if (prior && skipPreviouslySent) {
+      return { ...base, state: 'already_sent', note: prior === 'sent' ? 'Already emailed from this list' : 'Already queued in another campaign' }
+    }
+    if (suppressedById.has(r.id)) return { ...base, state: 'suppressed', note: `Suppressed (${suppressedById.get(r.id)})` }
+    return {
+      ...base,
+      state: 'send',
+      note: prior ? (prior === 'sent' ? 'Emailed before — sending again' : 'Also queued in another campaign') : null,
+    }
+  })
+  const sending = selection.filter((r) => r.state === 'send')
+
+  return {
+    list: { id: list.id, name: list.name, firstRow, lastRow },
+    range: { from: range.from, to: range.to, label: describeRange(range) },
+    skipPreviouslySent,
+    history: {
+      emailedCount: history.emailedCount,
+      queuedCount: history.queuedCount,
+      maxEmailedRow: history.maxEmailedRow,
+      nextRow: history.maxEmailedRow != null && lastRow != null && history.maxEmailedRow < lastRow ? history.maxEmailedRow + 1 : null,
+    },
+    totals: {
+      inRange: inRange.length,
+      valid: valid.length,
+      invalid: inRange.length - valid.length,
+      alreadySent: selection.filter((r) => r.state === 'already_sent').length,
+      suppressed: selection.filter((r) => r.state === 'suppressed').length,
+      willSend: sending.length,
+      firstSendRow: sending.length ? sending[0].row : null,
+      lastSendRow: sending.length ? sending[sending.length - 1].row : null,
+    },
+    selection: { rows: selection.slice(0, SELECTION_CAP), total: selection.length, truncated: selection.length > SELECTION_CAP },
   }
 }
 

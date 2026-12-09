@@ -7,6 +7,7 @@ import {
   createCampaign,
   getCampaignsForUser,
   getCampaignsForUserPaginated,
+  preflightCampaign,
   getCampaignForUser,
   getCampaignRecipients,
   updateCampaignStatus,
@@ -47,7 +48,9 @@ router.get('/', async (req, res, next) => {
 
 /* ── Create a campaign (template + list → campaign) ───────────
    POST /campaigns
-   { name?, templateId?, subject?, body?, listId, scheduledAt?, frequency? }
+   { name?, templateId?, subject?, body?, listId, scheduledAt?, frequency?,
+     rowFrom?, rowTo?, skipPreviouslySent?, expectedCount? }
+   rowFrom/rowTo (spreadsheet rows, inclusive) send only that slice of the list.
    This is the handoff point to the sending module: it produces a self-contained
    campaign record (snapshotted content + recipient count). Gated: building
    campaigns is a paid feature. */
@@ -55,6 +58,19 @@ router.post('/', requireActiveSubscription, async (req, res, next) => {
   try {
     const campaign = await createCampaign(req.user.id, req.body || {})
     res.status(201).json({ campaign })
+  } catch (err) {
+    if (err instanceof CampaignError) return res.status(err.status).json({ error: err.message })
+    next(err)
+  }
+})
+
+/* ── Preview a selection before creating a campaign ──────────
+   POST /campaigns/preflight   { listId, rowFrom?, rowTo?, skipPreviouslySent? }
+   Every row in the chosen range and what will happen to it (will send /
+   invalid / suppressed / already emailed). Read-only. */
+router.post('/preflight', async (req, res, next) => {
+  try {
+    res.json(await preflightCampaign(req.user.id, req.body || {}))
   } catch (err) {
     if (err instanceof CampaignError) return res.status(err.status).json({ error: err.message })
     next(err)

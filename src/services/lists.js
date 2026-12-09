@@ -6,6 +6,7 @@ import {
   validateRows,
 } from '../lib/validateRecipients.js'
 import { BLOCKED_REFERENCE_STATUSES } from './templates.js'
+import { applyRowRange } from '../lib/rowRange.js'
 
 /* Batch-insert size for the recipients table. Supabase/PostgREST handles large
    inserts, but we chunk to keep request payloads reasonable. */
@@ -23,6 +24,25 @@ export class ListError extends Error {
     this.name = 'ListError'
     this.status = status
   }
+}
+
+/* The spreadsheet row a recipient came from — what "send rows 10 to 40"
+   matches against. The browser sends `sheet_row` (it knows where the header
+   and blank lines were). Older clients send only `source_row` (1 = first data
+   line), which is header-on-row-1 → +1. Lists built from finder results have
+   neither and fall back to their position (`row_number`), which is also what
+   the database trigger does. */
+function sheetRowOf(r) {
+  const ok = (n) => Number.isInteger(n) && n >= 1 && n <= 10_000_000
+  if (ok(r.sheet_row)) return r.sheet_row
+  if (ok(r.source_row)) return r.source_row + 1
+  return ok(r.row_number) ? r.row_number : null
+}
+
+/* PostgREST reports an unknown column as PGRST204 (schema cache) or the
+   Postgres code 42703. */
+export function isMissingColumn(error, column) {
+  return (error?.code === 'PGRST204' || error?.code === '42703') && String(error?.message || '').includes(column)
 }
 
 /* Common logic to persist a draft list + recipients after parsing/validation.
@@ -73,12 +93,18 @@ async function insertDraftList({ userId, listName, filename, recipients, headers
         cc: r.cc || null,
         bcc: r.bcc || null,
         row_number: r.row_number,
+        sheet_row: sheetRowOf(r),
         is_valid: r.is_valid,
         errors: r.errors || [],
         warnings: r.warnings || [],
         extra_data: r.extra || r.extra_data || {},
       }))
-      const { error } = await supabase.from('recipients').insert(chunk)
+      let { error } = await supabase.from('recipients').insert(chunk)
+      // Backend deployed before migration 20240129000000 (no sheet_row column
+      // yet): store the list without it rather than fail the upload.
+      if (error && isMissingColumn(error, 'sheet_row')) {
+        ;({ error } = await supabase.from('recipients').insert(chunk.map(({ sheet_row: _s, ...rest }) => rest)))
+      }
       if (error) throw error
     }
   } catch (err) {
@@ -230,7 +256,7 @@ function sanitizeSearch(raw) {
    All of it runs in Postgres so large lists stay fast. */
 export async function getRecipients(
   listId,
-  { filter = 'all', page = 1, pageSize = 50, search = '', sort = 'row_number', dir = 'asc' } = {},
+  { filter = 'all', page = 1, pageSize = 50, search = '', sort = 'row_number', dir = 'asc', range = null } = {},
 ) {
   const from = (page - 1) * pageSize
   const to = from + pageSize - 1
@@ -253,6 +279,9 @@ export async function getRecipients(
   // actually send to — valid AND not suppressed.
   else if (filter === 'suppressed') query = query.not('suppressed_at', 'is', null)
   else if (filter === 'mailable') query = query.eq('is_valid', true).is('suppressed_at', null)
+
+  // Optional "rows 10 to 40" slice (spreadsheet rows). No range → unchanged.
+  query = applyRowRange(query, range)
 
   const term = sanitizeSearch(search)
   if (term) {

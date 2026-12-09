@@ -36,6 +36,9 @@ import { resumeRunningSearches as resumeRecruiterSearches } from './services/rec
 import agencyPipelineRoutes from './routes/agencyPipeline.js'
 import { resumeRunningPipelines } from './services/agencyPipeline.js'
 import companySearchRoutes from './routes/companySearch.js'
+import domainRoutes from './routes/domain.js'
+import placementRoutes from './routes/placement.js'
+import { resumePlacementTests } from './services/placement.js'
 import { resumeRunningSearches as resumeCompanySearches } from './services/companySearch.js'
 
 const app = express()
@@ -58,6 +61,13 @@ app.use(
     credentials: true,
   })
 )
+// Domain sender takes whole contact sheets as JSON (up to 50k rows), far past
+// the 100kb default. Mounted BEFORE the global parser: the router checks admin
+// auth first and only then parses with its own larger limit.
+app.use('/domain', domainRoutes)
+// Same reason: Gmail sheet uploads are large JSON bodies. The lists router
+// authenticates first, then parses (big limit on /lists/upload only).
+app.use('/lists', listRoutes)
 app.use(express.json())
 app.use(cookieParser())
 
@@ -65,7 +75,6 @@ app.get('/health', (_req, res) => res.json({ ok: true, service: 'zenviqo-backend
 app.use('/keepalive', keepaliveRoutes)
 
 app.use('/auth', authRoutes)
-app.use('/lists', listRoutes)
 app.use('/templates', templateRoutes)
 app.use('/campaigns', campaignRoutes)
 app.use('/admin', adminRoutes)
@@ -79,6 +88,7 @@ app.use('/recruiters', recruiterRoutes)
 app.use('/agency-pipeline', agencyPipelineRoutes)
 app.use('/company-search', companySearchRoutes)
 app.use('/agency', agencyRoutes)
+app.use('/placement', placementRoutes)
 
 app.use((err, _req, res, _next) => {
   console.error('[error]', err)
@@ -95,4 +105,6 @@ app.listen(env.port, () => {
   resumeRecruiterSearches()
   resumeRunningPipelines()
   resumeCompanySearches()
+  // Inbox placement tests: finish sends and keep checking seed inboxes.
+  resumePlacementTests().catch((err) => console.error('[placement] resume failed:', err))
 })
