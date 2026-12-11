@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase.js'
+import { GMAIL_FORMATS } from '../../supabase/functions/_shared/gmailMime.js'
 import { env, clampGapSeconds } from '../config/env.js'
 import { extractVariables } from '../lib/personalize.js'
 import { computeSendTimes, frequencyToIntervalSeconds } from '../lib/scheduleSends.js'
@@ -91,6 +92,9 @@ export async function createCampaign(userId, input = {}) {
   }
   subject = String(subject ?? '').trim()
   body = String(body ?? '')
+  // How the email goes out (rich / text / html): explicit input wins, else
+  // the template's. Snapshotted like subject/body.
+  const format = GMAIL_FORMATS.includes(input.format) ? input.format : template?.format || 'rich'
   if (!subject) throw new CampaignError('A subject line is required.', 422)
   if (!body.trim()) throw new CampaignError('A message body is required.', 422)
 
@@ -118,6 +122,9 @@ export async function createCampaign(userId, input = {}) {
       frequency: frequency && typeof frequency === 'object' ? frequency : {},
       track_opens: input.trackOpens !== false,
       track_clicks: input.trackClicks !== false,
+      // Only written when not the default, so a rich campaign never depends
+      // on the formats migration (20240131000000).
+      ...(format !== 'rich' ? { format } : {}),
       // Only written when used, so creating a plain campaign never depends on
       // these newer columns (20240129000000_gmail_row_ranges.sql).
       ...(ranged ? { row_from: range.from, row_to: range.to } : {}),

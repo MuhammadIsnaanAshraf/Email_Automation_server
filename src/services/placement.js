@@ -8,6 +8,7 @@ import { getTemplateForUser } from './templates.js'
 import { renderTemplate as renderGmailTemplate } from '../lib/personalize.js'
 import { renderTemplate as renderDomainTemplate } from '../lib/domainTemplate.js'
 import { sendEmail as resendSend, formatFrom, ResendError } from '../lib/resend.js'
+import { gmailParts, mimeContent } from '../../supabase/functions/_shared/gmailMime.js'
 import { FALLBACK_SAMPLE, getDomainTemplate, requireConfigured, resolveSender } from './domainSending.js'
 
 /* ─────────────────────────────────────────────────────────────
@@ -363,17 +364,17 @@ function encodeHeader(value) {
   return `=?UTF-8?B?${Buffer.from(value, 'utf8').toString('base64')}?=`
 }
 
-// Same MIME shape as send-tick/gmail.ts (single text/html part).
-function buildGmailRaw({ from, to, subject, html }) {
+// Same MIME as send-tick/gmail.ts — both use _shared/gmailMime.js.
+function buildGmailRaw({ from, to, subject, html, text }) {
+  const content = mimeContent({ html: html ?? null, text: text ?? null })
   const head = [
     `From: ${from}`,
     `To: ${to}`,
     `Subject: ${encodeHeader(String(subject).replace(/[\r\n]+/g, ' '))}`,
     'MIME-Version: 1.0',
-    'Content-Type: text/html; charset=UTF-8',
-    'Content-Transfer-Encoding: 8bit',
+    ...content.headers,
   ]
-  return base64Url(Buffer.from(`${head.join('\r\n')}\r\n\r\n${html}`, 'utf8'))
+  return base64Url(Buffer.from(`${head.join('\r\n')}\r\n\r\n${content.body}`, 'utf8'))
 }
 
 function seedContext(seed) {
@@ -385,7 +386,7 @@ function seedContext(seed) {
 function renderFor(test, tpl, seed) {
   if (test.channel === 'gmail') {
     const r = renderGmailTemplate({ subject: tpl.subject, body: tpl.body }, seedContext(seed))
-    return { subject: r.subject, html: r.body }
+    return { subject: r.subject, ...gmailParts(tpl.format, r.body) }
   }
   const ctx = { ...FALLBACK_SAMPLE, email: seed.email, email_domain: seed.email.split('@')[1] }
   const own = seedContext(seed)
@@ -408,7 +409,7 @@ async function loadTemplates(userId, channel, ids) {
       name: t.name,
       subject: t.subject,
       body: t.body || '',
-      format: channel === 'domain' ? t.format || 'text' : 'html',
+      format: channel === 'domain' ? t.format || 'text' : t.format || 'rich',
     })
   }
   return out
@@ -607,11 +608,12 @@ async function runTest(testId) {
 
 async function sendViaGmail(accessToken, test, tpl, resultId, to, content) {
   const from = test.from_name ? `${String(test.from_name).replace(/["\\<>\r\n]/g, '')} <${test.from_email}>` : test.from_email
-  const html = instrumentLikeCampaign(content.html, resultId, tpl.track || {})
+  // Plain-text templates carry no tracking, exactly like a real send.
+  const html = content.html != null ? instrumentLikeCampaign(content.html, resultId, tpl.track || {}) : null
   const res = await fetch(`${GMAIL_API}/messages/send`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ raw: buildGmailRaw({ from, to, subject: content.subject, html }) }),
+    body: JSON.stringify({ raw: buildGmailRaw({ from, to, subject: content.subject, html, text: content.text }) }),
     signal: AbortSignal.timeout(30_000),
   })
   if (!res.ok) {

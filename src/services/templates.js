@@ -1,5 +1,28 @@
 import { supabase } from '../lib/supabase.js'
 import { extractVariables } from '../lib/personalize.js'
+import { GMAIL_FORMATS } from '../../supabase/functions/_shared/gmailMime.js'
+
+/* Writes a templates row; if the formats migration (20240131000000) hasn't
+   run yet, retries without `format` so saving keeps working — a rich
+   template then behaves exactly as before. */
+function withoutFormat(row) {
+  const { format: _f, ...rest } = row
+  return rest
+}
+function formatColumnMissing(error) {
+  return (error?.code === 'PGRST204' || error?.code === '42703') && String(error?.message || '').includes('format')
+}
+async function writeTemplate(run, row) {
+  let res = await run(row)
+  if (res.error && formatColumnMissing(res.error)) {
+    if (row.format && row.format !== 'rich') {
+      throw new TemplateError('Plain-text and HTML templates need the latest database migration. Ask your admin to run it.', 503)
+    }
+    res = await run(withoutFormat(row))
+  }
+  if (res.error) throw res.error
+  return res.data
+}
 
 export class TemplateError extends Error {
   constructor(message, status = 400) {
@@ -15,8 +38,12 @@ const MAX_BODY = 100_000
 /* Normalize + validate incoming template fields. Both subject and body are
    optional individually, but a template must have at least one of them so we
    never save an entirely empty draft. */
-function cleanFields({ name, subject, body }, { requireName = true } = {}) {
+function cleanFields({ name, subject, body, format }, { requireName = true } = {}) {
   const out = {}
+  if (format !== undefined) {
+    if (!GMAIL_FORMATS.includes(format)) throw new TemplateError('Unknown template format.', 422)
+    out.format = format
+  }
   if (name !== undefined) out.name = String(name).trim()
   if (subject !== undefined) out.subject = String(subject ?? '')
   if (body !== undefined) out.body = String(body ?? '')
@@ -38,19 +65,17 @@ export async function createTemplate(userId, fields) {
     throw new TemplateError('A template needs a subject or a body.', 422)
   }
 
-  const { data, error } = await supabase
-    .from('templates')
-    .insert({
+  return writeTemplate(
+    (row) => supabase.from('templates').insert(row).select().single(),
+    {
       user_id: userId,
       name: clean.name,
       subject,
       body,
+      format: clean.format || 'rich',
       variables: extractVariables(subject, body),
-    })
-    .select()
-    .single()
-  if (error) throw error
-  return data
+    }
+  )
 }
 
 export async function getTemplatesForUser(userId) {
@@ -117,21 +142,17 @@ export async function updateTemplate(userId, templateId, fields) {
     throw new TemplateError('A template needs a subject or a body.', 422)
   }
 
-  const { data, error } = await supabase
-    .from('templates')
-    .update({
+  return writeTemplate(
+    (row) => supabase.from('templates').update(row).eq('id', templateId).eq('user_id', userId).select().single(),
+    {
       name: next.name,
       subject: next.subject,
       body: next.body,
+      format: clean.format ?? existing.format ?? 'rich',
       variables: extractVariables(next.subject, next.body),
       updated_at: new Date().toISOString(),
-    })
-    .eq('id', templateId)
-    .eq('user_id', userId)
-    .select()
-    .single()
-  if (error) throw error
-  return data
+    }
+  )
 }
 
 export async function deleteTemplate(userId, templateId) {

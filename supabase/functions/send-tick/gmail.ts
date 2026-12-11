@@ -1,3 +1,5 @@
+import { mimeContent } from '../_shared/gmailMime.js'
+
 // Gmail sending: refresh a user's OAuth access token, then send a message via
 // the Gmail REST API. Errors are classified as retryable vs terminal so the
 // caller can decide whether to reschedule or mark the send failed.
@@ -100,7 +102,10 @@ function buildRawMessage(opts: {
   cc?: string | null
   bcc?: string | null
   subject: string
-  html: string
+  /** HTML part. Omitted for a plain-text template. */
+  html?: string | null
+  /** Plain-text part. Omitted for a rich template (the original single-part HTML). */
+  text?: string | null
 }): string {
   const lines = [`From: ${opts.from}`, `To: ${opts.to}`]
   // Cc/Bcc ride on this same MIME message — Gmail delivers to them in the one
@@ -108,13 +113,11 @@ function buildRawMessage(opts: {
   // header is stripped from the message everyone receives.
   if (opts.cc) lines.push(`Cc: ${opts.cc}`)
   if (opts.bcc) lines.push(`Bcc: ${opts.bcc}`)
-  lines.push(
-    `Subject: ${encodeHeader(opts.subject)}`,
-    'MIME-Version: 1.0',
-    'Content-Type: text/html; charset=UTF-8',
-    'Content-Transfer-Encoding: 8bit'
-  )
-  return base64UrlEncode(`${lines.join('\r\n')}\r\n\r\n${opts.html}`)
+  // Content headers depend on the template format: rich → single text/html
+  // part (unchanged), text → text/plain, html → multipart/alternative.
+  const content = mimeContent({ html: opts.html ?? null, text: opts.text ?? null })
+  lines.push(`Subject: ${encodeHeader(opts.subject)}`, 'MIME-Version: 1.0', ...content.headers)
+  return base64UrlEncode(`${lines.join('\r\n')}\r\n\r\n${content.body}`)
 }
 
 export interface SentMessage {
@@ -131,7 +134,7 @@ export interface SentMessage {
    - 400 and other 4xx → terminal (bad address, etc.) → mark failed */
 export async function sendEmail(
   accessToken: string,
-  opts: { from: string; to: string; cc?: string | null; bcc?: string | null; subject: string; html: string }
+  opts: { from: string; to: string; cc?: string | null; bcc?: string | null; subject: string; html?: string | null; text?: string | null }
 ): Promise<SentMessage> {
   const raw = buildRawMessage(opts)
   const res = await fetch(

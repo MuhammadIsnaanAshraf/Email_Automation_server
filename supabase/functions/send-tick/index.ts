@@ -24,6 +24,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { decryptToken, encryptToken } from './crypto.ts'
 import { renderForRecipient } from './render.ts'
+import { gmailParts } from '../_shared/gmailMime.js'
 import {
   importTrackingKey,
   resolveTrackingBaseUrl,
@@ -108,6 +109,8 @@ function getTrackingConfig(): Promise<TrackingConfig | null> {
 interface CampaignContent {
   subject: string
   body: string
+  /** 'rich' (default) | 'text' | 'html' — see _shared/gmailMime.js */
+  format: string
   track_opens: boolean
   track_clicks: boolean
 }
@@ -346,13 +349,16 @@ async function processUserSend(
 
   try {
     const { subject, body } = renderForRecipient(campaign, send)
+    // Tracking can only ride on an HTML part; a plain-text email goes as written.
+    const parts = gmailParts(campaign.format, body)
     const sent = await sendEmail(accessToken, {
       from: fromAddress,
       to: send.email,
       cc: send.cc,
       bcc: send.bcc,
       subject,
-      html: await instrument(body, send.id, campaign),
+      html: parts.html != null ? await instrument(parts.html, send.id, campaign) : null,
+      text: parts.text ?? null,
     })
 
     // Read back the Message-ID Gmail stamped on it. This is what lets a bounce
@@ -494,9 +500,16 @@ Deno.serve(async (req) => {
     )
     const campaigns = new Map<string, CampaignContent>(
       (campaignRows || []).map(
-        (c: { id: string; subject: string; body: string; track_opens?: boolean; track_clicks?: boolean }) => [
+        (c: { id: string; subject: string; body: string; format?: string; track_opens?: boolean; track_clicks?: boolean }) => [
           c.id,
-          { subject: c.subject, body: c.body, track_opens: !!c.track_opens, track_clicks: !!c.track_clicks },
+          {
+            subject: c.subject,
+            body: c.body,
+            // Absent until the formats migration runs → 'rich', the original behaviour.
+            format: c.format || 'rich',
+            track_opens: !!c.track_opens,
+            track_clicks: !!c.track_clicks,
+          },
         ]
       )
     )

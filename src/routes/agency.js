@@ -2,7 +2,6 @@ import { Router } from 'express'
 import { requireAuth } from '../middleware/supabaseAuth.js'
 import {
   AgencyError,
-  signupAgency,
   getAgencySummary,
   listMembers,
   removeMember,
@@ -16,20 +15,11 @@ function handle(res, next, err) {
   return next(err)
 }
 
-/* POST /agency/signup  { name, email, password } — public. Creates the login
-   in 'pending'; it can sign in straight away but can't attach accounts until
-   an admin approves it. */
-router.post('/signup', async (req, res, next) => {
-  try {
-    const agency = await signupAgency({
-      name: req.body?.name,
-      email: req.body?.email,
-      password: req.body?.password,
-    })
-    res.status(201).json(agency)
-  } catch (err) {
-    handle(res, next, err)
-  }
+/* POST /agency/signup — disabled. Self-service sign-up is turned off:
+   accounts (agency or regular) are created by an admin in Supabase and can
+   only sign in. `signupAgency` is kept in services/agencies.js for reuse. */
+router.post('/signup', (req, res) => {
+  res.status(403).json({ error: 'Sign-up is disabled. Contact an administrator for an account.', code: 'signup_disabled' })
 })
 
 /* Everything below is for the agency login itself. If the client also sent
