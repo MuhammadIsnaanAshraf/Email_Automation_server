@@ -48,7 +48,7 @@ export function isMissingColumn(error, column) {
 /* Common logic to persist a draft list + recipients after parsing/validation.
    Used by both createDraftFromSheet (server-side parse) and createDraftFromData
    (client-side parse). */
-async function insertDraftList({ userId, listName, filename, recipients, headers, columnMap }) {
+async function insertDraftList({ userId, listName, filename, sheetName = null, recipients, headers, columnMap }) {
   if (recipients.length > MAX_RECIPIENTS) {
     throw new ListError(
       `This file produces ${recipients.length.toLocaleString()} recipients, which is over the ` +
@@ -62,21 +62,26 @@ async function insertDraftList({ userId, listName, filename, recipients, headers
   const validCount = recipients.filter((r) => r.is_valid).length
   const invalidCount = recipients.length - validCount
 
-  const { data: list, error: listErr } = await supabase
-    .from('recipient_lists')
-    .insert({
-      user_id: userId,
-      name: listName || filename || 'Untitled list',
-      source_filename: filename || null,
-      status: 'draft',
-      column_map: columnMapDescription,
-      detected_headers: headers,
-      total_rows: recipients.length,
-      valid_rows: validCount,
-      invalid_rows: invalidCount,
-    })
-    .select()
-    .single()
+  const listRow = {
+    user_id: userId,
+    name: listName || filename || 'Untitled list',
+    source_filename: filename || null,
+    status: 'draft',
+    column_map: columnMapDescription,
+    detected_headers: headers,
+    total_rows: recipients.length,
+    valid_rows: validCount,
+    invalid_rows: invalidCount,
+    // The workbook tab this list came from — written only for multi-tab
+    // files, so a plain upload never depends on the sheet-tabs migration.
+    ...(sheetName ? { sheet_name: sheetName } : {}),
+  }
+  let { data: list, error: listErr } = await supabase.from('recipient_lists').insert(listRow).select().single()
+  if (listErr && sheetName && isMissingColumn(listErr, 'sheet_name')) {
+    // Migration not run yet: keep the tab in the list name instead.
+    const { sheet_name: _s, ...rest } = listRow
+    ;({ data: list, error: listErr } = await supabase.from('recipient_lists').insert(rest).select().single())
+  }
   if (listErr) throw listErr
 
   try {
@@ -131,7 +136,7 @@ async function insertDraftList({ userId, listName, filename, recipients, headers
 
 /* Accept already-parsed-and-validated data from the frontend
    (client-side XLSX parsing). The data must already be in recipient shape. */
-export async function createDraftFromData({ userId, recipients, headers, columnMap, listName }) {
+export async function createDraftFromData({ userId, recipients, headers, columnMap, listName, filename = null, sheetName = null }) {
   const validCount = recipients.filter((r) => r.is_valid).length
   if (validCount < 1) {
     throw new ListError('This list has no valid recipients.', 422)
@@ -140,7 +145,8 @@ export async function createDraftFromData({ userId, recipients, headers, columnM
   return insertDraftList({
     userId,
     listName,
-    filename: listName || null,
+    filename: filename || listName || null,
+    sheetName,
     recipients,
     headers,
     columnMap,

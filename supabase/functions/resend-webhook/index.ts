@@ -81,6 +81,16 @@ export async function verifySvix(headers: Headers, body: string): Promise<boolea
 // "bounced", and "delivered" never overwrites a complaint.
 const RANK: Record<string, number> = { delayed: 1, delivered: 2, failed: 3, bounced: 4, complained: 5 }
 
+/* Our send id, from the tags domain-send-tick puts on every email. Resend
+   delivers tags as an object ({ send_id: "…" }) or as [{ name, value }]. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+function sendIdFromTags(tags: unknown): string | null {
+  let v: unknown = null
+  if (Array.isArray(tags)) v = tags.find((t) => t?.name === 'send_id')?.value
+  else if (tags && typeof tags === 'object') v = (tags as Record<string, unknown>).send_id
+  return typeof v === 'string' && UUID_RE.test(v) ? v : null
+}
+
 function mapEvent(type: string, data: Record<string, any>) {
   switch (type) {
     case 'email.delivered':
@@ -90,10 +100,13 @@ function mapEvent(type: string, data: Record<string, any>) {
     case 'email.bounced': {
       const b = data?.bounce || {}
       const detail = [b.type, b.subType, b.message].filter(Boolean).join(' — ').slice(0, 500) || null
-      // Resend reports permanent rejections here; only an explicitly
-      // temporary bounce is kept off the suppression list.
-      const temporary = /transient|temporary|soft/i.test(String(b.type || ''))
-      return { status: 'bounced', detail, suppress: temporary ? null : 'bounced' }
+      // Suppress only on a PERMANENT bounce. "Transient" and "Undetermined"
+      // (or no type at all) say nothing certain about the mailbox, and a false
+      // suppression silently blocks a real person forever. If the address
+      // really is dead, Resend suppresses it itself and the next attempt
+      // arrives as email.suppressed — which does suppress.
+      const permanent = /permanent|hard/i.test(String(b.type || ''))
+      return { status: 'bounced', detail, suppress: permanent ? 'bounced' : null }
     }
     case 'email.complained':
       return { status: 'complained', detail: 'Recipient marked the email as spam', suppress: 'complained' }
@@ -125,13 +138,19 @@ Deno.serve(async (req) => {
   const eventId = req.headers.get('svix-id')!
 
   try {
-    const { data: send } = resendId
-      ? await supabase
-          .from('domain_sends')
-          .select('id, user_id, normalized_email, delivery_status')
-          .eq('resend_id', resendId)
-          .maybeSingle()
+    const cols = 'id, user_id, normalized_email, delivery_status'
+    let { data: send } = resendId
+      ? await supabase.from('domain_sends').select(cols).eq('resend_id', resendId).maybeSingle()
       : { data: null }
+    // An event can beat the sender's own "sent" write (resend_id not stored
+    // yet). The send_id tag still identifies the email, so nothing is lost —
+    // a bounce in that window would otherwise never suppress the address.
+    if (!send) {
+      const tagged = sendIdFromTags(data.tags)
+      if (tagged) {
+        ;({ data: send } = await supabase.from('domain_sends').select(cols).eq('id', tagged).maybeSingle())
+      }
+    }
 
     // Apply first, record last: both steps are idempotent, so a failure part
     // way through is fixed by Resend's retry instead of being swallowed as a

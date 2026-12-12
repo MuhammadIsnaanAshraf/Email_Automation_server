@@ -70,6 +70,9 @@ router.post('/upload', requireActiveSubscription, express.json({ limit: UPLOAD_J
     // Summary only: the body is the whole sheet (contact data, up to 40 MB).
     console.log('[lists] upload:', { rows: Array.isArray(req.body?.recipients) ? req.body.recipients.length : 0 })
     const { name, recipients, headers, columnMap } = req.body
+    // Workbook tab + original file name (multi-tab files). Optional.
+    const sheetName = typeof req.body.sheetName === 'string' ? req.body.sheetName.trim().slice(0, 200) || null : null
+    const filename = typeof req.body.filename === 'string' ? req.body.filename.trim().slice(0, 255) || null : null
 
     if (!recipients || !Array.isArray(recipients) || recipients.length === 0) {
       throw new ListError('No recipients provided.', 400)
@@ -87,6 +90,8 @@ router.post('/upload', requireActiveSubscription, express.json({ limit: UPLOAD_J
       headers,
       columnMap,
       listName: name?.trim() || null,
+      filename,
+      sheetName,
     })
 
     const list = await getListForUser(req.user.id, listId)

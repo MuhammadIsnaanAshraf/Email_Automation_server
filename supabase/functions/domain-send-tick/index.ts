@@ -81,6 +81,7 @@ interface Campaign {
   from_email: string
   reply_to: string | null
   missing_policy: 'block' | 'skip' | 'blank'
+  daily_limit: number
   templates: Map<number, CampaignTemplate>
 }
 
@@ -147,7 +148,7 @@ async function loadCampaigns(ids: string[]) {
   const missing = ids.filter((id) => !campaignCache.has(id))
   if (!missing.length) return
   const [{ data: rows, error }, { data: tpls, error: tErr }] = await Promise.all([
-    supabase.from('domain_campaigns').select('id, status, from_name, from_email, reply_to, missing_policy').in('id', missing),
+    supabase.from('domain_campaigns').select('id, status, from_name, from_email, reply_to, missing_policy, daily_limit').in('id', missing),
     supabase.from('domain_campaign_templates').select('campaign_id, position, subject, format, body').in('campaign_id', missing),
   ])
   if (error || tErr) throw error || tErr
@@ -158,6 +159,42 @@ async function loadCampaigns(ids: string[]) {
   for (const t of tpls || []) {
     campaignCache.get(t.campaign_id)?.templates.set(t.position, t as CampaignTemplate)
   }
+}
+
+// ── Daily limit (enforced at send time) ──────────────────────
+/* The schedule is built to respect the campaign's daily limit, but retries,
+   a resume after a pause, or a throttled hour can bunch sends together. This
+   is the guarantee: at most daily_limit emails per campaign per UTC day. */
+const sentToday = new Map<string, number>()
+
+function nextUtcMidnight(): Date {
+  const d = new Date()
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1))
+}
+
+async function countSentToday(campaignId: string): Promise<number> {
+  if (sentToday.has(campaignId)) return sentToday.get(campaignId)!
+  const d = new Date()
+  const midnight = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())).toISOString()
+  const { count, error } = await supabase
+    .from('domain_sends')
+    .select('id', { count: 'exact', head: true })
+    .eq('campaign_id', campaignId)
+    .eq('status', 'sent')
+    .gte('sent_at', midnight)
+  if (error) throw error
+  sentToday.set(campaignId, count || 0)
+  return count || 0
+}
+
+/* Day is full: move the campaign's remaining queue to the next UTC day
+   (spacing kept) and hand this row back. */
+async function deferToTomorrow(send: Send) {
+  const until = nextUtcMidnight()
+  const { error } = await supabase.rpc('defer_domain_sends', { p_campaign_id: send.campaign_id, p_until: until.toISOString() })
+  // Function missing (migration not run yet): this row alone waits.
+  if (error) console.error('[domain-send-tick] defer_domain_sends failed; deferring one row', error)
+  await release(send, until.getTime() - Date.now(), null)
 }
 
 async function refreshStatus(campaignId: string): Promise<string | null> {
@@ -188,11 +225,17 @@ async function processSend(send: Send, successCampaigns: Set<string>): Promise<R
 
   // Defence in depth: never send as a domain other than the configured one.
   const fromDomain = campaign.from_email.split('@').pop()?.toLowerCase()
+  // Only THIS campaign is affected, so the rest of the tick carries on.
   if (!FROM_DOMAIN || fromDomain !== FROM_DOMAIN) {
     const msg = `Sender ${campaign.from_email} is not on the configured domain (${FROM_DOMAIN || 'RESEND_FROM_DOMAIN unset'}).`
     await setCampaignError(send.campaign_id, msg)
     await release(send, 5 * 60_000, msg)
-    return 'stop'
+    return 'released'
+  }
+
+  if ((await countSentToday(send.campaign_id)) >= (campaign.daily_limit || Infinity)) {
+    await deferToTomorrow(send)
+    return 'released'
   }
 
   // Suppressed in the seconds since the claim (webhook ran concurrently)?
@@ -253,6 +296,7 @@ async function processSend(send: Send, successCampaigns: Set<string>): Promise<R
     case 'sent':
       await markSent(send.id, outcome.id)
       successCampaigns.add(send.campaign_id)
+      sentToday.set(send.campaign_id, (sentToday.get(send.campaign_id) || 0) + 1)
       return 'sent'
     case 'permanent':
       await markFailed(send.id, outcome.message)
@@ -280,6 +324,7 @@ async function tick() {
   let processed = 0
   let stopped = false
   campaignCache.clear()
+  sentToday.clear()
 
   while (!stopped && processed < MAX_PER_TICK && Date.now() - started < TIME_BUDGET_MS) {
     const { data: batch, error } = await supabase.rpc('claim_domain_sends', {

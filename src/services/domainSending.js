@@ -352,21 +352,26 @@ export async function createDomainList(userId, input = {}) {
     Object.entries(columnMap).map(([field, idx]) => [field, idx == null ? null : headers[idx] || `Column ${idx + 1}`])
   )
 
-  const { data: list, error } = await supabase
-    .from('domain_lists')
-    .insert({
-      user_id: userId,
-      name,
-      source_filename: input.filename ? String(input.filename).slice(0, 255) : null,
-      headers,
-      column_map: described,
-      tokens,
-      total_rows: recipients.length,
-      valid_rows: valid,
-      invalid_rows: recipients.length - valid,
-    })
-    .select()
-    .single()
+  // The workbook tab this sheet came from (multi-tab files only).
+  const sheetName = typeof input.sheetName === 'string' ? input.sheetName.trim().slice(0, 200) || null : null
+  const row = {
+    user_id: userId,
+    name,
+    source_filename: input.filename ? String(input.filename).slice(0, 255) : null,
+    headers,
+    column_map: described,
+    tokens,
+    total_rows: recipients.length,
+    valid_rows: valid,
+    invalid_rows: recipients.length - valid,
+    ...(sheetName ? { sheet_name: sheetName } : {}),
+  }
+  let { data: list, error } = await supabase.from('domain_lists').insert(row).select().single()
+  if (error && sheetName && (error.code === 'PGRST204' || error.code === '42703') && String(error.message).includes('sheet_name')) {
+    // Sheet-tabs migration not run yet: the tab still shows in the name.
+    const { sheet_name: _s, ...rest } = row
+    ;({ data: list, error } = await supabase.from('domain_lists').insert(rest).select().single())
+  }
   if (error) throw error
 
   try {
@@ -819,7 +824,14 @@ export async function createDomainCampaign(userId, input = {}) {
   const name = String(input.name || '').trim().slice(0, 200)
   if (!name) throw new DomainError('Give the campaign a name.', 422)
   const sender = resolveSender(input)
-  const { startAt } = normalizeStartAt(input.startAt || null)
+  // normalizeStartAt is shared with Gmail campaigns and throws their error
+  // type; translate it so the admin sees the real reason, not a 500.
+  let startAt
+  try {
+    ;({ startAt } = normalizeStartAt(input.startAt || null))
+  } catch (err) {
+    throw new DomainError(err.message || 'That send time is not valid.', err.status || 422)
+  }
   const gapSeconds = clampGapSeconds(input.gapSeconds, env.resend.defaultGapSeconds)
   const dailyLimit = Math.max(1, Math.min(Math.floor(Number(input.dailyLimit) || env.resend.defaultDailyLimit), 1_000_000))
 
@@ -859,7 +871,10 @@ export async function createDomainCampaign(userId, input = {}) {
       from_name: sender.fromName,
       from_email: sender.fromEmail,
       reply_to: sender.replyTo,
-      status: 'scheduled',
+      // Born paused: the sender only claims rows of scheduled/sending
+      // campaigns, so nothing can go out while the outbox is still being
+      // written in chunks. Activated below once every row exists.
+      status: 'paused',
       scheduled_at: startAt.toISOString(),
       gap_seconds: gapSeconds,
       daily_limit: dailyLimit,
@@ -906,6 +921,14 @@ export async function createDomainCampaign(userId, input = {}) {
       const { error: sErr } = await supabase.from('domain_sends').insert(rows.slice(i, i + CHUNK))
       if (sErr) throw sErr
     }
+
+    const { error: aErr } = await supabase
+      .from('domain_campaigns')
+      .update({ status: 'scheduled' })
+      .eq('id', campaign.id)
+      .eq('status', 'paused')
+    if (aErr) throw aErr
+    campaign.status = 'scheduled'
   } catch (err) {
     // All-or-nothing: never leave a campaign with half an outbox.
     await supabase.from('domain_campaigns').delete().eq('id', campaign.id)
