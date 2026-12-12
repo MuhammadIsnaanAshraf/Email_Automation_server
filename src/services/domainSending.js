@@ -3,7 +3,7 @@ import { env, clampGapSeconds } from '../config/env.js'
 import { computeSendTimes } from '../lib/scheduleSends.js'
 import { normalizeStartAt } from './campaigns.js'
 import { renderTemplate, requiredVariables, variableNames } from '../lib/domainTemplate.js'
-import { ISSUE_LABELS, domainFields, sheetFieldKeys, sheetTokens, isValidEmail } from '../lib/domainRecipients.js'
+import { ISSUE_LABELS, domainFields, sheetFieldKeys, sheetTokens, isValidEmail, dedupeColumns, dedupeValue } from '../lib/domainRecipients.js'
 import { sendEmail, formatFrom, getDomainStatus, ResendError } from '../lib/resend.js'
 import { parseRowRange, describeRange } from '../lib/rowRange.js'
 
@@ -277,7 +277,7 @@ export async function listDomainLists(userId, { search = '', page = 1, pageSize 
   const from = (page - 1) * pageSize
   const { data, error, count } = await q.order('created_at', { ascending: false }).range(from, from + pageSize - 1)
   if (error) throw error
-  const lists = (data || []).map((l) => ({ ...l, tokens: sheetTokens(l) }))
+  const lists = (data || []).map((l) => ({ ...l, tokens: sheetTokens(l), dedupe_columns: dedupeColumns(l) }))
   return { lists, total: count || 0, page, pageSize }
 }
 
@@ -399,7 +399,7 @@ export { describeRange }
 
 /* Every row of the sheet inside the range — valid and invalid, so the admin
    sees the whole slice they picked — in sheet order. */
-async function loadRangeRecipients(userId, list, range) {
+async function loadRangeRecipients(userId, list, range, dedupeBy = null) {
   const keys = sheetFieldKeys(list)
   const out = []
   for (let from = 0; ; from += CHUNK) {
@@ -428,6 +428,8 @@ async function loadRangeRecipients(userId, list, range) {
         normalized_email: (r.normalized_email || email).trim().toLowerCase() || null,
         name: r.name,
         fields: domainFields(r, keys),
+        // The value duplicates are compared on ('' = blank, never a duplicate).
+        dedupe_key: dedupeBy ? dedupeValue(r, dedupeBy) : '',
         is_valid: Boolean(r.is_valid) && emailOk,
         errors: r.is_valid && !emailOk ? ['invalid_email'] : r.errors || [],
       })
@@ -540,17 +542,20 @@ async function loadOrderedTemplates(userId, templateIds) {
    → { decisions, planned, excluded, perTemplate }
      decision.state: 'send' | 'duplicate' | 'suppressed' | 'already_sent' | 'missing'
 
-   'duplicate': the same address appears earlier in the selection (a sheet
-   may repeat an address, or list it on two rows) — it is emailed once. */
+   'duplicate': only when the admin chose a column to find duplicates by
+   (dedupeBy): a row whose value in that column already appeared on an
+   earlier row of the selection is left out, and the decision names that
+   earlier row (duplicateOf). Blank values never count as duplicates. No
+   column chosen → nothing is treated as a duplicate. */
 export function planSends(
   recipients,
   templates,
-  { suppressed = new Map(), missingPolicy = 'block', previously = new Map(), skipPreviouslySent = false } = {}
+  { suppressed = new Map(), missingPolicy = 'block', previously = new Map(), skipPreviouslySent = false, dedupeBy = null } = {}
 ) {
   const n = templates.length
   const decisions = []
   const excluded = { suppressed: [], missing: [], alreadySent: [], duplicates: [] }
-  const seen = new Set()
+  const seen = new Map() // dedupe value → sheet row where it first appeared
   const perTemplate = templates.map((t) => ({ position: t.position, name: t.name, assigned: 0, sending: 0, missing: {} }))
 
   recipients.forEach((r, k) => {
@@ -561,12 +566,15 @@ export function planSends(
     const prior = previously.get(r.id) || null
     const base = { recipient: r, position, previously: prior }
 
-    if (r.normalized_email && seen.has(r.normalized_email)) {
-      excluded.duplicates.push({ row: r.sheet_row, email: r.email })
-      decisions.push({ ...base, state: 'duplicate' })
-      return
+    if (dedupeBy && r.dedupe_key) {
+      if (seen.has(r.dedupe_key)) {
+        const duplicateOf = seen.get(r.dedupe_key)
+        excluded.duplicates.push({ row: r.sheet_row, email: r.email, duplicateOf })
+        decisions.push({ ...base, state: 'duplicate', duplicateOf })
+        return
+      }
+      seen.set(r.dedupe_key, r.sheet_row)
     }
-    if (r.normalized_email) seen.add(r.normalized_email)
 
     const reason = suppressed.get(r.normalized_email)
     if (reason) {
@@ -609,10 +617,16 @@ async function buildPlan(userId, input) {
   const range = normalizeRowRange(input.rowFrom, input.rowTo)
   const skipPreviouslySent = input.skipPreviouslySent !== false
   const missingPolicy = normalizeMissingPolicy(input.missingPolicy)
+  const dedupeOptions = dedupeColumns(list)
+  const dedupeBy = input.dedupeBy ? String(input.dedupeBy) : null
+  const dedupe = dedupeBy ? dedupeOptions.find((o) => o.key === dedupeBy) : null
+  if (dedupeBy && !dedupe) {
+    throw new DomainError('The column chosen for finding duplicates is not in this sheet. Pick another one.', 422)
+  }
 
   const [templates, inRange, bounds, history, suppressed] = await Promise.all([
     loadOrderedTemplates(userId, input.templateIds),
-    loadRangeRecipients(userId, list, range),
+    loadRangeRecipients(userId, list, range, dedupeBy),
     sheetRowBounds(list.id),
     loadSheetHistory(userId, list.id),
     loadSuppressedSet(userId),
@@ -632,13 +646,20 @@ async function buildPlan(userId, input) {
     missingPolicy,
     previously: history.byRecipient,
     skipPreviouslySent,
+    dedupeBy,
   })
-  return { list, range, skipPreviouslySent, templates, inRange, recipients, bounds, history, missingPolicy, ...plan }
+  return { list, range, skipPreviouslySent, templates, inRange, recipients, bounds, history, missingPolicy, dedupe, dedupeOptions, ...plan }
 }
 
 const SELECTION_CAP = 5000
 
-function planSummary({ list, range, skipPreviouslySent, templates, inRange, recipients, bounds, history, missingPolicy, decisions, planned, excluded, perTemplate }) {
+function invalidReason(r) {
+  const labels = (r.errors || []).map((c) => ISSUE_LABELS[c] || c).filter(Boolean)
+  if (!r.email) labels.unshift('No email address')
+  return [...new Set(labels)].join('; ') || 'Invalid email address'
+}
+
+function planSummary({ list, range, skipPreviouslySent, templates, inRange, recipients, bounds, history, missingPolicy, dedupe, dedupeOptions, decisions, planned, excluded, perTemplate }) {
   const byPosition = new Map(templates.map((t) => [t.position, t]))
 
   // First rows of the rotation, rendered, so the admin sees exactly who gets
@@ -660,8 +681,20 @@ function planSummary({ list, range, skipPreviouslySent, templates, inRange, reci
   // Every row of the selection — including invalid ones — with what will
   // happen to it. This is the "these rows are selected" list.
   const decisionById = new Map(decisions.map((d) => [d.recipient.id, d]))
-  const selection = inRange.slice(0, SELECTION_CAP).map((r) => {
+  // Rows that will NOT be emailed are always listed (with their reason), even
+  // past the cap — those are the ones the admin needs to check in the sheet.
+  const dupLabel = dedupe?.key === 'email' ? 'email address' : `"${dedupe?.label}"`
+  let shownSend = 0
+  const selection = []
+  for (const r of inRange) {
     const d = decisionById.get(r.id)
+    if (d?.state === 'send') {
+      if (shownSend >= SELECTION_CAP) continue
+      shownSend++
+    }
+    selection.push(describeRow(r, d))
+  }
+  function describeRow(r, d) {
     if (!d) {
       return {
         row: r.sheet_row,
@@ -669,7 +702,7 @@ function planSummary({ list, range, skipPreviouslySent, templates, inRange, reci
         name: r.name,
         position: null,
         state: 'invalid',
-        note: ISSUE_LABELS[r.errors?.[0]] || 'Invalid row',
+        note: invalidReason(r),
       }
     }
     return {
@@ -681,13 +714,13 @@ function planSummary({ list, range, skipPreviouslySent, templates, inRange, reci
       note:
         d.state === 'missing' ? `Missing ${d.missing.map((v) => `{{${v}}}`).join(', ')}` :
         d.state === 'suppressed' ? `Suppressed (${d.note})` :
-        d.state === 'duplicate' ? 'Same address as an earlier row — emailed once' :
+        d.state === 'duplicate' ? `Same ${dupLabel} as row ${d.duplicateOf} — only that row is emailed` :
         d.state === 'already_sent' ? (d.note === 'sent' ? 'Already emailed from this sheet' : 'Already queued in another campaign') :
         d.missing?.length ? `Sends with blank ${d.missing.map((v) => `{{${v}}}`).join(', ')}` :
         d.previously ? (d.previously === 'sent' ? 'Emailed before — sending again' : 'Also queued in another campaign') :
         null,
     }
-  })
+  }
 
   const sendRows = planned.map((d) => d.recipient.sheet_row)
   return {
@@ -695,6 +728,7 @@ function planSummary({ list, range, skipPreviouslySent, templates, inRange, reci
     range: { from: range.from, to: range.to, label: describeRange(range) },
     skipPreviouslySent,
     missingPolicy,
+    dedupe: { by: dedupe?.key || null, label: dedupe?.label || null, options: dedupeOptions },
     history: {
       emailedCount: history.emailedCount,
       queuedCount: history.queuedCount,
@@ -715,7 +749,7 @@ function planSummary({ list, range, skipPreviouslySent, templates, inRange, reci
     },
     perTemplate,
     rotation,
-    selection: { rows: selection, total: inRange.length, truncated: inRange.length > SELECTION_CAP },
+    selection: { rows: selection, total: inRange.length, truncated: selection.length < inRange.length },
     missingSample: excluded.missing.slice(0, 50),
     suppressedSample: excluded.suppressed.slice(0, 20),
   }

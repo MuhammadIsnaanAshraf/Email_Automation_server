@@ -163,3 +163,43 @@ export function isValidEmail(value) {
   if (at < 1 || at > 64) return false
   return EMAIL_RE.test(s)
 }
+
+/* ── Duplicate detection (chosen per campaign) ───────────────────────────
+   The admin may pick ONE column to find duplicates by: the email address or
+   any column of the sheet. No choice → no duplicate filter at all.
+
+   Key format: 'email' | 'col:<extra_data label>' | 'name' | 'website'. */
+export function dedupeColumns(list) {
+  const headers = Array.isArray(list?.detected_headers) ? list.detected_headers : []
+  const labels = columnLabels(headers)
+  const map = list?.column_map || {}
+  const trimmed = (h) => (h == null ? '' : String(h).trim())
+  const out = [{ key: 'email', label: 'Email address' }]
+  const seen = new Set(['email'])
+  labels.forEach((label, i) => {
+    const header = trimmed(headers[i]) || label
+    let key
+    if (header === trimmed(map.email)) return // already offered as "Email address"
+    if (header === trimmed(map.cc) || header === trimmed(map.bcc)) return // not stored per row
+    if (header === trimmed(map.name)) key = 'name'
+    else if (header === trimmed(map.website)) key = 'website'
+    else key = `col:${label}`
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push({ key, label: trimmed(headers[i]) || `Column ${i + 1} (no header)` })
+  })
+  return out
+}
+
+/* The comparable value of a row for that key ('' = blank, never a duplicate). */
+export function dedupeValue(recipient, key) {
+  let v
+  if (key === 'email') v = recipient.normalized_email || recipient.email
+  else if (key === 'name') v = recipient.name
+  else if (key === 'website') v = recipient.website || recipient.company
+  else if (String(key).startsWith('col:')) {
+    const extra = recipient.extra_data && typeof recipient.extra_data === 'object' ? recipient.extra_data : {}
+    v = extra[String(key).slice(4)]
+  }
+  return String(v ?? '').trim().toLowerCase().replace(/\s+/g, ' ')
+}
