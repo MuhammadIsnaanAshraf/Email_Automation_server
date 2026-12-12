@@ -9,7 +9,7 @@ import { renderTemplate as renderGmailTemplate } from '../lib/personalize.js'
 import { renderTemplate as renderDomainTemplate } from '../lib/domainTemplate.js'
 import { sendEmail as resendSend, formatFrom, ResendError } from '../lib/resend.js'
 import { gmailParts, mimeContent } from '../../supabase/functions/_shared/gmailMime.js'
-import { FALLBACK_SAMPLE, getDomainTemplate, requireConfigured, resolveSender } from './domainSending.js'
+import { FALLBACK_SAMPLE, domainFormat, requireConfigured, resolveSender } from './domainSending.js'
 
 /* ─────────────────────────────────────────────────────────────
    Inbox placement tests — which Gmail tab does a template land in?
@@ -400,7 +400,8 @@ function renderFor(test, tpl, seed) {
 async function loadTemplates(userId, channel, ids) {
   const out = []
   for (const id of ids) {
-    const t = channel === 'gmail' ? await getTemplateForUser(userId, id) : await getDomainTemplate(userId, id)
+    // One template library for both channels (Email Compose).
+    const t = await getTemplateForUser(userId, id)
     if (!t) throw new PlacementError('One of the selected templates no longer exists.', 404)
     if (!String(t.subject || '').trim()) throw new PlacementError(`Template "${t.name}" has no subject.`, 422)
     out.push({
@@ -409,7 +410,8 @@ async function loadTemplates(userId, channel, ids) {
       name: t.name,
       subject: t.subject,
       body: t.body || '',
-      format: channel === 'domain' ? t.format || 'text' : t.format || 'rich',
+      // Domain: how Resend sends it (rich → html). Gmail: the template's own format.
+      format: channel === 'domain' ? domainFormat(t.format) : t.format || 'rich',
     })
   }
   return out

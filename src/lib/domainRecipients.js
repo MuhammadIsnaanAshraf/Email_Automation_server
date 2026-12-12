@@ -1,26 +1,28 @@
 import { normalizeToken } from './domainTemplate.js'
+import { buildContext } from './personalize.js'
+import { ISSUE_LABELS as SHEET_ISSUE_LABELS } from './validateRecipients.js'
 
-/* Domain sender — sheet → recipients.
+/* Domain sender — a shared sheet row → the variables a template can use.
 
-   A sheet has an email column plus any of: name, username / handle,
-   category / niche, profile link — and any other columns the admin wants to
-   use. Every column becomes a {{variable}} named after its header; the
-   recognised ones also get stable canonical names (and aliases) so templates
-   don't depend on how a particular sheet happened to label them.
+   Sheets are the SAME lists the Gmail sender uses (recipient_lists /
+   recipients): uploaded once, sendable through either channel. A row keeps
+   its mapped columns (email, name, website) in their own fields and every
+   other column in extra_data, keyed by the sheet's header.
 
-   Validation is strict on purpose (this feeds a real send):
-     • the email must be a single, well-formed address,
-     • a repeated address is kept once — later copies are flagged invalid and
-       never emailed, so nobody receives the same campaign twice. */
-
-export const CANONICAL_FIELDS = ['email', 'name', 'username', 'category', 'profile_link']
+   The context is built in two layers so one template renders the same in
+   both senders:
+     1. exactly what the Gmail sender sees (personalize.buildContext): email,
+        name, full_name, first_name, last_name, website + every extra column;
+     2. the domain extras: each key also under the domain's stricter variable
+        name ("Followers (k)" → followers_k), plus username / handle,
+        category / niche, profile_link / profile_url / profile and
+        email_domain when the sheet has such columns.
+   The result is snapshotted onto every outbox row, so preview == send. */
 
 const FIELD_SYNONYMS = {
-  email: ['email', 'e mail', 'email address', 'mail', 'email id', 'contact email', 'business email', 'work email', 'recipient', 'recipient email'],
-  name: ['name', 'full name', 'contact name', 'creator name', 'person', 'first name', 'display name', 'influencer name'],
-  username: ['username', 'user name', 'handle', 'user', 'user handle', 'tiktok handle', 'tiktok username', 'instagram handle', 'instagram username', 'ig handle', 'ig username', 'creator handle', 'account'],
+  username: ['username', 'user name', 'handle', 'user handle', 'tiktok handle', 'tiktok username', 'instagram handle', 'instagram username', 'ig handle', 'ig username', 'creator handle'],
   category: ['category', 'niche', 'industry', 'vertical', 'segment', 'genre', 'categories', 'niches', 'content category'],
-  profile_link: ['profile link', 'profile', 'profile url', 'link', 'url', 'profile_link', 'tiktok link', 'tiktok url', 'instagram link', 'instagram url', 'social link', 'social url', 'channel url', 'channel link'],
+  profile_link: ['profile link', 'profile', 'profile url', 'profile_link', 'tiktok link', 'tiktok url', 'instagram link', 'instagram url', 'social link', 'social url', 'channel url', 'channel link'],
 }
 
 // Canonical field → extra variable names that resolve to the same value.
@@ -29,15 +31,10 @@ const ALIASES = {
   profile_link: ['profile_url', 'profile'],
 }
 
-export const MAX_ROWS = 50_000
-export const MAX_COLUMNS = 60
-export const MAX_CELL = 2_000
-
 export const ISSUE_LABELS = {
-  missing_email: 'Missing email address',
-  invalid_email: 'Email address is not valid',
-  multiple_emails: 'Cell holds more than one address — use one per row',
-  duplicate_email: 'Duplicate address (kept only the first time it appears)',
+  ...SHEET_ISSUE_LABELS,
+  // Older domain-uploaded rows carried these codes.
+  multiple_emails: 'Cell holds more than one address',
   profile_link_normalized: 'Profile link had no https:// — added',
   profile_link_not_url: 'Profile link does not look like a URL',
 }
@@ -46,64 +43,114 @@ function normalizeHeader(h) {
   return String(h ?? '').trim().toLowerCase().replace(/[_\-.]+/g, ' ').replace(/\s+/g, ' ')
 }
 
-/* Header index for each canonical field (first match wins, each column used
-   once). → { email: 2, name: 0, username: null, … } */
-export function suggestColumnMap(headers = []) {
+/* The extra_data key each column is stored under (same rule as the uploader:
+   the trimmed header, or column_N for a blank one). */
+function columnLabels(headers = []) {
+  return headers.map((h, i) => String(h ?? '').trim() || `column_${i + 1}`)
+}
+
+/* Which extra_data key holds the username / category / profile link of this
+   sheet (null when the sheet has no such column). Computed once per sheet. */
+export function sheetFieldKeys(list) {
+  const headers = Array.isArray(list?.detected_headers) ? list.detected_headers : []
+  const labels = columnLabels(headers)
   const normalized = headers.map(normalizeHeader)
+  // Columns the uploader mapped to email / name / website aren't in extra_data.
+  const mapped = new Set(
+    Object.values(list?.column_map || {})
+      .filter(Boolean)
+      .map((h) => String(h).trim())
+  )
   const used = new Set()
-  const map = Object.fromEntries(CANONICAL_FIELDS.map((f) => [f, null]))
-  for (const field of CANONICAL_FIELDS) {
-    for (const synonym of FIELD_SYNONYMS[field]) {
-      const idx = normalized.findIndex((h, i) => h === synonym && !used.has(i))
+  const out = {}
+  for (const [field, synonyms] of Object.entries(FIELD_SYNONYMS)) {
+    out[field] = null
+    for (const synonym of synonyms) {
+      const idx = normalized.findIndex((h, i) => h === synonym && !used.has(i) && !mapped.has(labels[i]))
       if (idx !== -1) {
-        map[field] = idx
+        out[field] = labels[idx]
         used.add(idx)
         break
       }
     }
   }
-  // No exact header for email? Fall back to any header mentioning "email".
-  if (map.email == null) {
-    const idx = normalized.findIndex((h, i) => h.includes('email') && !used.has(i))
-    if (idx !== -1) map.email = idx
-  }
-  return map
-}
-
-/* Accept a column map from the client as { field: index | null }, check every
-   index is a real column and no column is used twice. */
-export function sanitizeColumnMap(columnMap, headerCount) {
-  const out = {}
-  const used = new Set()
-  for (const field of CANONICAL_FIELDS) {
-    const raw = columnMap?.[field]
-    if (raw === null || raw === undefined || raw === '') {
-      out[field] = null
-      continue
-    }
-    const idx = Number(raw)
-    if (!Number.isInteger(idx) || idx < 0 || idx >= headerCount) {
-      throw new Error(`The column chosen for "${field}" does not exist in this sheet.`)
-    }
-    if (used.has(idx)) throw new Error('The same column is mapped to two different fields.')
-    used.add(idx)
-    out[field] = idx
-  }
-  if (out.email == null) throw new Error('Choose which column holds the email address.')
   return out
 }
 
-/* Variable name for each column: its normalized header, or column_N. Two
-   headers that normalize to the same name get _2, _3 … so none is lost. */
-export function columnTokens(headers = []) {
-  const seen = new Map()
-  return headers.map((h, i) => {
-    let base = normalizeToken(h) || `column_${i + 1}`
-    if (/^\d/.test(base)) base = `col_${base}`
-    const n = (seen.get(base) || 0) + 1
-    seen.set(base, n)
-    return n === 1 ? base : `${base}_${n}`
+function normalizeProfileLink(raw) {
+  if (!raw) return ''
+  if (/^https?:\/\//i.test(raw)) return raw
+  if (/^(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(raw)) return `https://${raw}`
+  return raw
+}
+
+/* recipient: a `recipients` row (email, name, company, extra_data).
+   keys: sheetFieldKeys(list) — pass it in when building many rows. */
+export function domainFields(recipient = {}, keys = {}) {
+  const extra = recipient.extra_data && typeof recipient.extra_data === 'object' ? recipient.extra_data : {}
+  const base = buildContext({
+    email: recipient.email,
+    name: recipient.name,
+    website: recipient.website || recipient.company,
+    extra,
   })
+
+  const fields = {}
+  const put = (key, value) => {
+    if (value == null) return
+    const v = String(value).trim()
+    if (!v || !key) return
+    fields[key] = v
+  }
+  // Layer 1: Gmail names (a template written for Gmail keeps working) …
+  for (const [k, v] of Object.entries(base)) put(k, v)
+  // … and the same values under the domain's variable names.
+  for (const [k, v] of Object.entries(base)) {
+    const dk = normalizeToken(k)
+    if (dk && !(dk in fields)) put(dk, v)
+  }
+
+  // Layer 2: the canonical creator fields, when the sheet has those columns.
+  // Only ADDS names: a variable the Gmail sender also knows keeps exactly the
+  // Gmail value, so one template reads the same through both channels.
+  const add = (key, value) => {
+    if (!(key in fields)) put(key, value)
+  }
+  const cell = (label) => (label ? String(extra[label] ?? '').trim() : '')
+  const username = cell(keys.username).replace(/^@+/, '')
+  if (username) {
+    add('username', username)
+    add('handle', `@${username}`)
+  }
+  const category = cell(keys.category)
+  if (category) {
+    add('category', category)
+    for (const a of ALIASES.category) add(a, category)
+  }
+  const profile = normalizeProfileLink(cell(keys.profile_link))
+  if (profile) {
+    add('profile_link', profile)
+    for (const a of ALIASES.profile_link) add(a, profile)
+  }
+  const email = String(recipient.email || '')
+  if (email.includes('@')) add('email_domain', email.split('@').pop().toLowerCase())
+
+  return fields
+}
+
+/* Every variable a sheet's rows can fill (for the template pickers). */
+export function sheetTokens(list) {
+  const headers = Array.isArray(list?.detected_headers) ? list.detected_headers : []
+  const sample = { email: 'a@b.co', name: 'A B', website: 'x', extra_data: {} }
+  const mappedWebsite = list?.column_map?.website
+  if (!mappedWebsite) delete sample.website
+  if (!list?.column_map?.name) delete sample.name
+  const mapped = new Set(Object.values(list?.column_map || {}).filter(Boolean).map((h) => String(h).trim()))
+  columnLabels(headers).forEach((label) => {
+    if (!mapped.has(label)) sample.extra_data[label] = 'x'
+  })
+  const keys = sheetFieldKeys(list)
+  return Object.keys(domainFields(sample, keys)).filter((k) => /^[a-z0-9_]+$/.test(k))
 }
 
 const EMAIL_RE =
@@ -115,136 +162,4 @@ export function isValidEmail(value) {
   const at = s.lastIndexOf('@')
   if (at < 1 || at > 64) return false
   return EMAIL_RE.test(s)
-}
-
-function cleanCell(value) {
-  if (value == null) return ''
-  return String(value)
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-    .replace(/ /g, ' ')
-    .trim()
-    .slice(0, MAX_CELL)
-}
-
-function cleanEmail(raw) {
-  return cleanCell(raw)
-    .replace(/^mailto:/i, '')
-    .replace(/^<|>$/g, '')
-    .trim()
-}
-
-function normalizeProfileLink(raw) {
-  if (!raw) return { value: '', warning: null }
-  if (/^https?:\/\//i.test(raw)) return { value: raw, warning: null }
-  if (/^(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(raw)) {
-    return { value: `https://${raw}`, warning: 'profile_link_normalized' }
-  }
-  return { value: raw, warning: 'profile_link_not_url' }
-}
-
-/* The spreadsheet row number of each data row, as sent by the browser (it
-   reads the file and knows where the header and blank lines were). Accepted
-   only if it is one positive, strictly increasing integer per row; otherwise
-   the usual layout is assumed — header on row 1, data from row 2. */
-export function sanitizeLineNumbers(lineNumbers, rowCount) {
-  if (Array.isArray(lineNumbers) && lineNumbers.length === rowCount) {
-    let prev = 0
-    const ok = lineNumbers.every((n) => {
-      const good = Number.isInteger(n) && n > prev && n <= 10_000_000
-      prev = n
-      return good
-    })
-    if (ok) return lineNumbers
-  }
-  return Array.from({ length: rowCount }, (_, i) => i + 2)
-}
-
-/* Validate the whole sheet. rows: string[][] (data rows, header excluded).
-   lineNumbers: spreadsheet row of each entry in `rows` (see above).
-   → { recipients, tokens } where each recipient is ready to insert and
-   `fields` is exactly the variable context the renderer will see. */
-export function buildRecipients(headers, rows, columnMap, lineNumbers) {
-  const lines = sanitizeLineNumbers(lineNumbers, rows.length)
-  const tokens = columnTokens(headers)
-  const seen = new Set()
-  const recipients = []
-  const allTokens = new Set()
-
-  rows.forEach((row, i) => {
-    const cells = headers.map((_, idx) => cleanCell(row?.[idx]))
-    if (cells.every((c) => c === '')) return // fully empty line
-
-    const get = (field) => (columnMap[field] == null ? '' : cells[columnMap[field]])
-    const fields = {}
-    cells.forEach((value, idx) => {
-      if (value !== '') fields[tokens[idx]] = value
-    })
-
-    const errors = []
-    const warnings = []
-
-    const rawEmail = cleanEmail(get('email'))
-    let email = rawEmail
-    if (!rawEmail) errors.push('missing_email')
-    else if (/[\s,;]/.test(rawEmail) && rawEmail.split(/[\s,;]+/).filter(Boolean).length > 1) errors.push('multiple_emails')
-    else if (!isValidEmail(rawEmail)) errors.push('invalid_email')
-
-    const normalizedEmail = rawEmail ? rawEmail.toLowerCase() : ''
-    if (!errors.length) {
-      if (seen.has(normalizedEmail)) errors.push('duplicate_email')
-      else seen.add(normalizedEmail)
-    }
-
-    const name = get('name')
-    const username = get('username').replace(/^@+/, '')
-    const category = get('category')
-    const profile = normalizeProfileLink(get('profile_link'))
-    if (profile.warning) warnings.push(profile.warning)
-
-    // Canonical names override a same-named header column.
-    if (email) fields.email = email
-    if (name) {
-      fields.name = name
-      fields.full_name = name
-      const parts = name.split(/\s+/)
-      fields.first_name = parts[0]
-      if (parts.length > 1) fields.last_name = parts[parts.length - 1]
-    }
-    if (username) {
-      fields.username = username
-      fields.handle = `@${username}`
-    }
-    if (category) {
-      fields.category = category
-      for (const a of ALIASES.category) fields[a] = category
-    }
-    if (profile.value) {
-      fields.profile_link = profile.value
-      for (const a of ALIASES.profile_link) fields[a] = profile.value
-    }
-    if (email && email.includes('@')) fields.email_domain = email.split('@').pop().toLowerCase()
-
-    Object.keys(fields).forEach((k) => allTokens.add(k))
-
-    recipients.push({
-      row_number: i + 1,
-      sheet_row: lines[i],
-      email: email || null,
-      normalized_email: normalizedEmail || null,
-      name: name || null,
-      username: username || null,
-      category: category || null,
-      profile_link: profile.value || null,
-      fields,
-      is_valid: errors.length === 0,
-      errors,
-      warnings,
-    })
-  })
-
-  // Canonical variables first (only those this sheet actually fills), then
-  // every column's own name.
-  const canonical = ['email', 'name', 'first_name', 'last_name', 'username', 'handle', 'category', 'niche', 'profile_link']
-  const ordered = [...canonical.filter((t) => allTokens.has(t)), ...tokens.filter((t) => allTokens.has(t)), ...allTokens]
-  return { recipients, tokens: [...new Set(ordered)] }
 }

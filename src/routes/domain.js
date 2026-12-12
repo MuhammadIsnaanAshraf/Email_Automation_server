@@ -5,17 +5,10 @@ import {
   getDomainSettings,
   listDomainTemplates,
   getDomainTemplate,
-  createDomainTemplate,
-  updateDomainTemplate,
-  deleteDomainTemplate,
   previewDomainTemplate,
   sendDomainTest,
-  inspectSheet,
-  createDomainList,
   listDomainLists,
   getDomainListRecipients,
-  renameDomainList,
-  deleteDomainList,
   listDomainSuppressions,
   addDomainSuppression,
   removeDomainSuppression,
@@ -37,9 +30,9 @@ import {
    requireAuth, so it can't reach this either. */
 const router = Router()
 // Auth BEFORE the body parser, so an unauthenticated caller can never make the
-// server read a 25 MB body. This router is mounted ahead of the global
+// server read a large body. This router is mounted ahead of the global
 // express.json() (see server.js), so it parses its own bodies.
-router.use(requireAuth, requireAdmin, express.json({ limit: '25mb' }))
+router.use(requireAuth, requireAdmin, express.json({ limit: '2mb' }))
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -87,24 +80,11 @@ router.get('/templates/:id', handle(async (req, res) => {
   if (!template) return res.status(404).json({ error: 'Template not found.' })
   res.json({ template })
 }))
-router.post('/templates', handle(async (req, res) => {
-  res.status(201).json({ template: await createDomainTemplate(req.user.id, req.body || {}) })
-}))
-router.put('/templates/:id', handle(async (req, res) => {
-  res.json({ template: await updateDomainTemplate(req.user.id, req.params.id, req.body || {}) })
-}))
-router.delete('/templates/:id', handle(async (req, res) => {
-  await deleteDomainTemplate(req.user.id, req.params.id)
-  res.json({ ok: true })
-}))
+/* Templates and sheets are the SHARED ones (Email Compose / Upload Email
+   Sheet): created, edited and deleted there. The domain sender only reads
+   them, so there are no write routes here. */
 
 // ── Contact sheets ──
-router.post('/lists/inspect', handle(async (req, res) => {
-  res.json(inspectSheet(req.body || {}))
-}))
-router.post('/lists', handle(async (req, res) => {
-  res.status(201).json({ list: await createDomainList(req.user.id, req.body || {}) })
-}))
 router.get('/lists', handle(async (req, res) => {
   res.json(await listDomainLists(req.user.id, paging(req.query, 200, 50)))
 }))
@@ -116,13 +96,6 @@ router.get('/lists/:id', handle(async (req, res) => {
     rowFrom: req.query.rowFrom,
     rowTo: req.query.rowTo,
   }))
-}))
-router.patch('/lists/:id', handle(async (req, res) => {
-  res.json({ list: await renameDomainList(req.user.id, req.params.id, req.body?.name) })
-}))
-router.delete('/lists/:id', handle(async (req, res) => {
-  await deleteDomainList(req.user.id, req.params.id)
-  res.json({ ok: true })
 }))
 
 // ── Suppressions ──

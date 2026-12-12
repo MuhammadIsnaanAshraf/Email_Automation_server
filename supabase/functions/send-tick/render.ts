@@ -2,7 +2,8 @@
 // what the sender fills in matches the app's live preview. Replaces {{token}}
 // placeholders using a recipient's snapshotted fields.
 
-const TOKEN_RE = /\{\{\s*([\w\s-]+?)\s*\}\}/g
+// {{ token }} or {{ token | fallback }} (fallback used when the value is empty).
+const TOKEN_RE = /\{\{\s*([\w\s-]+?)\s*(?:\|\s*([^{}]*?)\s*)?\}\}/g
 
 function normalizeToken(token: string): string {
   return String(token || '')
@@ -46,9 +47,10 @@ function buildContext(recipient: RecipientLike): Record<string, string> {
 // Unresolved tokens are dropped (this is a real send, not a preview).
 function renderText(text: string, ctx: Record<string, string>): string {
   if (!text) return ''
-  return String(text).replace(TOKEN_RE, (_whole, raw) => {
+  return String(text).replace(TOKEN_RE, (_whole, raw, fallback) => {
     const key = normalizeToken(raw)
-    return key in ctx ? ctx[key] : ''
+    if (key in ctx) return ctx[key]
+    return fallback !== undefined ? fallback : ''
   })
 }
 

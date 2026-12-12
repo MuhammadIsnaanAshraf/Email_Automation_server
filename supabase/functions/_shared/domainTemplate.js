@@ -107,7 +107,8 @@ export function renderString(text, ctx = {}, { mode = 'text', keepUnknown = fals
    - format 'html': html is the filled document; text is derived from it so
      the message carries a proper plain-text alternative. */
 export function renderTemplate(template, ctx = {}, { keepUnknown = false } = {}) {
-  const format = template?.format === 'html' ? 'html' : 'text'
+  // 'rich' (the shared Email Compose editor) is HTML too.
+  const format = template?.format === 'html' || template?.format === 'rich' ? 'html' : 'text'
   const missing = new Set()
 
   const subject = renderString(template?.subject || '', ctx, { mode: 'subject', keepUnknown, missing })

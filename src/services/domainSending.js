@@ -2,41 +2,30 @@ import { supabase } from '../lib/supabase.js'
 import { env, clampGapSeconds } from '../config/env.js'
 import { computeSendTimes } from '../lib/scheduleSends.js'
 import { normalizeStartAt } from './campaigns.js'
-import {
-  TEMPLATE_FORMATS,
-  renderTemplate,
-  requiredVariables,
-  variableNames,
-} from '../lib/domainTemplate.js'
-import {
-  MAX_ROWS,
-  MAX_COLUMNS,
-  ISSUE_LABELS,
-  buildRecipients,
-  sanitizeColumnMap,
-  suggestColumnMap,
-  columnTokens,
-  isValidEmail,
-} from '../lib/domainRecipients.js'
+import { renderTemplate, requiredVariables, variableNames } from '../lib/domainTemplate.js'
+import { ISSUE_LABELS, domainFields, sheetFieldKeys, sheetTokens, isValidEmail } from '../lib/domainRecipients.js'
 import { sendEmail, formatFrom, getDomainStatus, ResendError } from '../lib/resend.js'
 import { parseRowRange, describeRange } from '../lib/rowRange.js'
 
 /* ─────────────────────────────────────────────────────────────
-   Domain sender (Resend) — templates, contact sheets, campaigns.
+   Domain sender (Resend) — campaigns over the SHARED sheets and templates.
 
-   Entirely separate from the Gmail pipeline (services/campaigns.js etc.): own
-   tables, own queue, own Edge Function. Only scheduling helpers are shared
-   (computeSendTimes / normalizeStartAt are pure functions).
+   Sheets (recipient_lists / recipients) and templates (templates) are the
+   same ones the Gmail sender uses: upload once on "Upload Email Sheet", write
+   once in "Email Compose", send through either channel. This module only
+   READS them; what it owns is the Resend side — campaigns, the ordered
+   template snapshot, the outbox (domain_sends), suppressions and events.
 
    Row ranges: a campaign can take a slice of a sheet — "rows 10 to 40" —
    using the spreadsheet's own row numbers. Upload once, send in slices; rows
-   already emailed from the same sheet are skipped by default.
+   already emailed by the domain sender from the same sheet are skipped by
+   default.
 
    Template rotation: a campaign carries an ORDERED list of N templates. The
-   k-th valid row of the selection (0-based, in sheet order) gets template
-   k mod N — with 40 rows and 7 templates, the first 7 get templates 1–7, the
-   8th gets template 1 again, the 9th template 2, … The assignment is computed
-   once at create time and stored on every outbox row, so it can't shift.
+   k-th valid recipient of the selection (0-based, in sheet order) gets
+   template k mod N — with 40 rows and 7 templates, the first 7 get templates
+   1–7, the 8th gets template 1 again, … The assignment is computed once at
+   create time and stored on every outbox row, so it can't shift.
    ───────────────────────────────────────────────────────────── */
 
 export class DomainError extends Error {
@@ -56,6 +45,7 @@ export const FALLBACK_SAMPLE = {
   full_name: 'Jordan Lee',
   first_name: 'Jordan',
   last_name: 'Lee',
+  website: 'https://example.com',
   username: 'jordanlee',
   handle: '@jordanlee',
   category: 'Beauty',
@@ -95,137 +85,119 @@ export async function getDomainSettings({ fresh = false } = {}) {
   }
 }
 
-// ── Templates ─────────────────────────────────────────────────
+// ── Templates (shared with Gmail; read-only here) ─────────────
 
-function cleanTemplate(input, { partial = false } = {}) {
-  const out = {}
-  if (!partial || input.name !== undefined) {
-    out.name = String(input.name ?? '').trim()
-    if (!out.name) throw new DomainError('Template name is required.', 422)
-    if (out.name.length > 200) throw new DomainError('Template name is too long (max 200).', 422)
-  }
-  if (!partial || input.subject !== undefined) {
-    out.subject = String(input.subject ?? '').replace(/[\r\n]+/g, ' ').trim()
-    if (!out.subject) throw new DomainError('A subject line is required.', 422)
-    if (out.subject.length > 500) throw new DomainError('Subject line is too long (max 500).', 422)
-  }
-  if (!partial || input.format !== undefined) {
-    out.format = TEMPLATE_FORMATS.includes(input.format) ? input.format : 'text'
-  }
-  if (!partial || input.body !== undefined) {
-    out.body = String(input.body ?? '').replace(/\r\n?/g, '\n')
-    if (!out.body.trim()) throw new DomainError('The email body is empty.', 422)
-    if (out.body.length > 200_000) throw new DomainError('The email body is too long (max 200,000 characters).', 422)
-  }
-  return out
+/* A shared template's format → how Resend sends it. "rich" (the Email
+   Compose editor) is HTML, exactly like Gmail sends it; "text" stays plain
+   text; "html" is HTML. Older rows without a format are rich. */
+export function domainFormat(format) {
+  return format === 'text' ? 'text' : 'html'
+}
+
+function shapeTemplate(t) {
+  if (!t) return t
+  const format = ['rich', 'text', 'html'].includes(t.format) ? t.format : 'rich'
+  return { ...t, format, send_format: domainFormat(format) }
 }
 
 export async function listDomainTemplates(userId, { search = '', page = 1, pageSize = 50 } = {}) {
-  let q = supabase
-    .from('domain_templates')
-    .select('id, name, subject, format, variables, created_at, updated_at', { count: 'exact' })
-    .eq('user_id', userId)
+  let q = supabase.from('templates').select('*', { count: 'exact' }).eq('user_id', userId)
   const term = escapeLike(search)
   if (term) q = q.or(`name.ilike.%${term}%,subject.ilike.%${term}%`)
   const from = (page - 1) * pageSize
   const { data, error, count } = await q.order('updated_at', { ascending: false }).range(from, from + pageSize - 1)
   if (error) throw error
-  return { templates: data || [], total: count || 0, page, pageSize }
+  const templates = (data || []).map((t) => {
+    const s = shapeTemplate(t)
+    // The list view doesn't need whole bodies; the variables are what matter.
+    const { body, ...rest } = s
+    return { ...rest, variables: variableNames(t.subject, body) }
+  })
+  return { templates, total: count || 0, page, pageSize }
 }
 
 export async function getDomainTemplate(userId, id) {
   const { data, error } = await supabase
-    .from('domain_templates')
+    .from('templates')
     .select('*')
     .eq('id', id)
     .eq('user_id', userId)
     .maybeSingle()
   if (error) throw error
-  return data
+  return shapeTemplate(data)
 }
 
-export async function createDomainTemplate(userId, input = {}) {
-  const t = cleanTemplate(input)
-  const { data, error } = await supabase
-    .from('domain_templates')
-    .insert({ user_id: userId, ...t, variables: variableNames(t.subject, t.body) })
-    .select()
-    .single()
-  if (error) throw error
-  return data
-}
-
-export async function updateDomainTemplate(userId, id, input = {}) {
-  const existing = await getDomainTemplate(userId, id)
-  if (!existing) throw new DomainError('Template not found.', 404)
-  const patch = cleanTemplate(input, { partial: true })
-  const next = { ...existing, ...patch }
-  const { data, error } = await supabase
-    .from('domain_templates')
-    .update({ ...patch, variables: variableNames(next.subject, next.body) })
-    .eq('id', id)
-    .eq('user_id', userId)
-    .select()
-    .single()
-  if (error) throw error
-  return data
-}
-
-/* Campaigns hold their own snapshot of every template, so deleting one never
-   changes a campaign that already exists. */
-export async function deleteDomainTemplate(userId, id) {
-  const { error, count } = await supabase
-    .from('domain_templates')
-    .delete({ count: 'exact' })
-    .eq('id', id)
-    .eq('user_id', userId)
-  if (error) throw error
-  if (!count) throw new DomainError('Template not found.', 404)
+/* An unsaved template from the request body (preview / test of a draft). */
+function inlineTemplate(input) {
+  const subject = String(input.subject ?? '').replace(/[\r\n]+/g, ' ').trim()
+  const body = String(input.body ?? '').replace(/\r\n?/g, '\n')
+  if (!subject) throw new DomainError('A subject line is required.', 422)
+  if (!body.trim()) throw new DomainError('The email body is empty.', 422)
+  return shapeTemplate({ name: 'test', subject, body, format: input.format })
 }
 
 /* Sample recipient: a specific row, else the sheet's first valid row, else a
    built-in example. */
 async function sampleContext(userId, { listId, recipientId } = {}) {
-  if (recipientId) {
-    const { data } = await supabase
-      .from('domain_recipients')
-      .select('row_number, email, fields')
-      .eq('id', recipientId)
-      .eq('user_id', userId)
-      .maybeSingle()
-    if (data) return { source: 'row', row: data.row_number, email: data.email, ctx: data.fields || {} }
+  const pick = async (q) => {
+    const { data } = await q.limit(1).maybeSingle()
+    return data
   }
-  if (listId) {
-    const { data } = await supabase
-      .from('domain_recipients')
-      .select('row_number, email, fields')
-      .eq('list_id', listId)
-      .eq('user_id', userId)
-      .eq('is_valid', true)
-      .order('row_number', { ascending: true })
-      .limit(1)
-      .maybeSingle()
-    if (data) return { source: 'row', row: data.row_number, email: data.email, ctx: data.fields || {} }
+  let row = null
+  if (recipientId) {
+    row = await pick(
+      supabase.from('recipients').select('list_id, row_number, sheet_row, email, name, company, extra_data').eq('id', recipientId).eq('user_id', userId)
+    )
+  }
+  if (!row && listId) {
+    row = await pick(
+      supabase
+        .from('recipients')
+        .select('list_id, row_number, sheet_row, email, name, company, extra_data')
+        .eq('list_id', listId)
+        .eq('user_id', userId)
+        .eq('is_valid', true)
+        .order('row_number', { ascending: true })
+    )
+  }
+  if (row) {
+    const list = await getDomainList(userId, row.list_id)
+    return { source: 'row', row: row.sheet_row ?? row.row_number, email: row.email, ctx: domainFields(row, sheetFieldKeys(list)) }
   }
   return { source: 'sample', row: null, email: FALLBACK_SAMPLE.email, ctx: FALLBACK_SAMPLE }
 }
 
+async function resolveTemplate(userId, input) {
+  if (input.templateId) {
+    const t = await getDomainTemplate(userId, input.templateId)
+    if (!t) throw new DomainError('Template not found.', 404)
+    return t
+  }
+  return inlineTemplate(input)
+}
+
 export async function previewDomainTemplate(userId, input = {}) {
-  const format = TEMPLATE_FORMATS.includes(input.format) ? input.format : 'text'
-  const subject = String(input.subject ?? '')
-  const body = String(input.body ?? '')
+  const template = input.templateId
+    ? await resolveTemplate(userId, input)
+    : shapeTemplate({ subject: String(input.subject ?? ''), body: String(input.body ?? ''), format: input.format })
   const sample = await sampleContext(userId, input)
-  const rendered = renderTemplate({ subject, body, format }, sample.ctx, { keepUnknown: true })
+  const rendered = renderTemplate(
+    { subject: template.subject, body: template.body, format: template.send_format },
+    sample.ctx,
+    { keepUnknown: true }
+  )
   return {
     source: sample.source,
     row: sample.row,
     email: sample.email,
+    name: template.name || null,
     subject: rendered.subject,
     text: rendered.text,
     html: rendered.html,
-    format,
+    format: template.format,
+    sendFormat: template.send_format,
     missing: rendered.missing,
-    variables: variableNames(subject, body),
+    variables: variableNames(template.subject, template.body),
     availableTokens: Object.keys(sample.ctx),
   }
 }
@@ -258,16 +230,10 @@ export async function sendDomainTest(userId, input = {}) {
   const to = String(input.to || '').trim()
   if (!isValidEmail(to)) throw new DomainError('Enter a valid address to send the test to.', 422)
 
-  let template
-  if (input.templateId) {
-    template = await getDomainTemplate(userId, input.templateId)
-    if (!template) throw new DomainError('Template not found.', 404)
-  } else {
-    template = cleanTemplate({ name: 'test', ...input })
-  }
+  const template = await resolveTemplate(userId, input)
   const sender = resolveSender(input)
   const sample = await sampleContext(userId, input)
-  const r = renderTemplate(template, sample.ctx)
+  const r = renderTemplate({ subject: template.subject, body: template.body, format: template.send_format }, sample.ctx)
 
   try {
     const res = await sendEmail({
@@ -285,49 +251,7 @@ export async function sendDomainTest(userId, input = {}) {
   }
 }
 
-// ── Contact sheets ────────────────────────────────────────────
-
-function cleanSheet({ headers, rows }) {
-  if (!Array.isArray(headers) || headers.length === 0) throw new DomainError('The sheet has no header row.', 422)
-  if (headers.length > MAX_COLUMNS) throw new DomainError(`The sheet has more than ${MAX_COLUMNS} columns.`, 422)
-  if (!Array.isArray(rows) || rows.length === 0) throw new DomainError('The sheet has no data rows.', 422)
-  if (rows.length > MAX_ROWS) {
-    throw new DomainError(`The sheet has ${rows.length.toLocaleString()} rows; the limit is ${MAX_ROWS.toLocaleString()}.`, 422)
-  }
-  const cleanHeaders = headers.map((h) => String(h ?? '').trim().slice(0, 200))
-  const cleanRows = rows.map((r) => (Array.isArray(r) ? r.slice(0, cleanHeaders.length).map((c) => (c == null ? '' : String(c))) : []))
-  return { headers: cleanHeaders, rows: cleanRows }
-}
-
-/* Auto-detected column mapping + a validated preview, before anything is saved. */
-export function inspectSheet(input = {}) {
-  const { headers, rows } = cleanSheet(input)
-  const columnMap = input.columnMap ? sanitizeOrThrow(input.columnMap, headers.length) : suggestColumnMap(headers)
-  const result = columnMap.email == null ? null : buildRecipients(headers, rows, columnMap, input.rowNumbers)
-  return {
-    headers,
-    columnMap,
-    columnTokens: columnTokens(headers),
-    tokens: result?.tokens || [],
-    totals: result
-      ? {
-          total: result.recipients.length,
-          valid: result.recipients.filter((r) => r.is_valid).length,
-          invalid: result.recipients.filter((r) => !r.is_valid).length,
-        }
-      : null,
-    sample: (result?.recipients || []).slice(0, 25).map(decorateRecipient),
-    issueLabels: ISSUE_LABELS,
-  }
-}
-
-function sanitizeOrThrow(columnMap, headerCount) {
-  try {
-    return sanitizeColumnMap(columnMap, headerCount)
-  } catch (err) {
-    throw new DomainError(err.message, 422)
-  }
-}
+// ── Sheets (shared with Gmail; read-only here) ────────────────
 
 function decorateRecipient(r) {
   return {
@@ -340,66 +264,27 @@ function decorateRecipient(r) {
   }
 }
 
-export async function createDomainList(userId, input = {}) {
-  const { headers, rows } = cleanSheet(input)
-  const columnMap = sanitizeOrThrow(input.columnMap, headers.length)
-  const { recipients, tokens } = buildRecipients(headers, rows, columnMap, input.rowNumbers)
-  const valid = recipients.filter((r) => r.is_valid).length
-  if (valid === 0) throw new DomainError('No row in this sheet has a valid email address.', 422)
-
-  const name = String(input.name || input.filename || 'Untitled sheet').trim().slice(0, 200) || 'Untitled sheet'
-  const described = Object.fromEntries(
-    Object.entries(columnMap).map(([field, idx]) => [field, idx == null ? null : headers[idx] || `Column ${idx + 1}`])
-  )
-
-  // The workbook tab this sheet came from (multi-tab files only).
-  const sheetName = typeof input.sheetName === 'string' ? input.sheetName.trim().slice(0, 200) || null : null
-  const row = {
-    user_id: userId,
-    name,
-    source_filename: input.filename ? String(input.filename).slice(0, 255) : null,
-    headers,
-    column_map: described,
-    tokens,
-    total_rows: recipients.length,
-    valid_rows: valid,
-    invalid_rows: recipients.length - valid,
-    ...(sheetName ? { sheet_name: sheetName } : {}),
-  }
-  let { data: list, error } = await supabase.from('domain_lists').insert(row).select().single()
-  if (error && sheetName && (error.code === 'PGRST204' || error.code === '42703') && String(error.message).includes('sheet_name')) {
-    // Sheet-tabs migration not run yet: the tab still shows in the name.
-    const { sheet_name: _s, ...rest } = row
-    ;({ data: list, error } = await supabase.from('domain_lists').insert(rest).select().single())
-  }
-  if (error) throw error
-
-  try {
-    for (let i = 0; i < recipients.length; i += CHUNK) {
-      const chunk = recipients.slice(i, i + CHUNK).map((r) => ({ ...r, list_id: list.id, user_id: userId }))
-      const { error: insErr } = await supabase.from('domain_recipients').insert(chunk)
-      if (insErr) throw insErr
-    }
-  } catch (err) {
-    await supabase.from('domain_lists').delete().eq('id', list.id)
-    throw err
-  }
-  return list
-}
-
+/* Every sheet the admin uploaded (any channel), newest first. Archived
+   sheets are hidden, as on the Gmail side. */
 export async function listDomainLists(userId, { search = '', page = 1, pageSize = 50 } = {}) {
-  let q = supabase.from('domain_lists').select('*', { count: 'exact' }).eq('user_id', userId)
+  let q = supabase
+    .from('recipient_lists')
+    .select('*', { count: 'exact' })
+    .eq('user_id', userId)
+    .neq('status', 'archived')
   const term = escapeLike(search)
-  if (term) q = q.ilike('name', `%${term}%`)
+  if (term) q = q.or(`name.ilike.%${term}%,source_filename.ilike.%${term}%`)
   const from = (page - 1) * pageSize
   const { data, error, count } = await q.order('created_at', { ascending: false }).range(from, from + pageSize - 1)
   if (error) throw error
-  return { lists: data || [], total: count || 0, page, pageSize }
+  const lists = (data || []).map((l) => ({ ...l, tokens: sheetTokens(l) }))
+  return { lists, total: count || 0, page, pageSize }
 }
 
 export async function getDomainList(userId, id) {
+  if (!id) return null
   const { data, error } = await supabase
-    .from('domain_lists')
+    .from('recipient_lists')
     .select('*')
     .eq('id', id)
     .eq('user_id', userId)
@@ -408,6 +293,7 @@ export async function getDomainList(userId, id) {
   return data
 }
 
+/* A sheet's rows, with what the DOMAIN sender already did to each. */
 export async function getDomainListRecipients(
   userId,
   listId,
@@ -417,20 +303,21 @@ export async function getDomainListRecipients(
   if (!list) throw new DomainError('Sheet not found.', 404)
   const range = normalizeRowRange(rowFrom, rowTo)
   let q = supabase
-    .from('domain_recipients')
-    .select('id, row_number, sheet_row, email, name, username, category, profile_link, fields, is_valid, errors, warnings', { count: 'exact' })
+    .from('recipients')
+    .select('id, row_number, sheet_row, email, name, company, extra_data, is_valid, errors, warnings', { count: 'exact' })
     .eq('list_id', listId)
+    .eq('user_id', userId)
   if (filter === 'valid') q = q.eq('is_valid', true)
   if (filter === 'invalid') q = q.eq('is_valid', false)
   if (range.from != null) q = q.gte('sheet_row', range.from)
   if (range.to != null) q = q.lte('sheet_row', range.to)
   const term = escapeLike(search)
-  if (term) q = q.or(`email.ilike.%${term}%,name.ilike.%${term}%,username.ilike.%${term}%,category.ilike.%${term}%`)
+  if (term) q = q.or(`email.ilike.%${term}%,name.ilike.%${term}%`)
   const from = (page - 1) * pageSize
   const { data, error, count } = await q.order('row_number', { ascending: true }).range(from, from + pageSize - 1)
   if (error) throw error
 
-  // Which of these rows were already emailed / are queued by a campaign.
+  // Which of these rows the domain sender already emailed / has queued.
   const ids = (data || []).map((r) => r.id)
   const history = new Map()
   if (ids.length) {
@@ -450,37 +337,12 @@ export async function getDomainListRecipients(
     const h = history.get(r.id)
     return {
       ...decorateRecipient(r),
+      website: r.company,
       emailed: h ? (h.status === 'sent' ? 'sent' : 'queued') : null,
       emailed_at: h ? h.sent_at || h.scheduled_at : null,
     }
   })
   return { list, recipients, total: count || 0, page, pageSize, rowFrom: range.from, rowTo: range.to }
-}
-
-export async function renameDomainList(userId, id, name) {
-  const clean = String(name || '').trim().slice(0, 200)
-  if (!clean) throw new DomainError('Name is required.', 422)
-  const { data, error } = await supabase
-    .from('domain_lists')
-    .update({ name: clean })
-    .eq('id', id)
-    .eq('user_id', userId)
-    .select()
-    .maybeSingle()
-  if (error) throw error
-  if (!data) throw new DomainError('Sheet not found.', 404)
-  return data
-}
-
-/* Safe at any time: campaigns snapshot their recipients. */
-export async function deleteDomainList(userId, id) {
-  const { error, count } = await supabase
-    .from('domain_lists')
-    .delete({ count: 'exact' })
-    .eq('id', id)
-    .eq('user_id', userId)
-  if (error) throw error
-  if (!count) throw new DomainError('Sheet not found.', 404)
 }
 
 // ── Suppressions ──────────────────────────────────────────────
@@ -537,19 +399,39 @@ export { describeRange }
 
 /* Every row of the sheet inside the range — valid and invalid, so the admin
    sees the whole slice they picked — in sheet order. */
-async function loadRangeRecipients(userId, listId, range) {
+async function loadRangeRecipients(userId, list, range) {
+  const keys = sheetFieldKeys(list)
   const out = []
   for (let from = 0; ; from += CHUNK) {
     let q = supabase
-      .from('domain_recipients')
-      .select('id, row_number, sheet_row, email, normalized_email, name, fields, is_valid, errors')
-      .eq('list_id', listId)
+      .from('recipients')
+      .select('id, row_number, sheet_row, email, normalized_email, name, company, extra_data, is_valid, errors')
+      .eq('list_id', list.id)
       .eq('user_id', userId)
     if (range.from != null) q = q.gte('sheet_row', range.from)
     if (range.to != null) q = q.lte('sheet_row', range.to)
-    const { data, error } = await q.order('row_number', { ascending: true }).range(from, from + CHUNK - 1)
+    const { data, error } = await q
+      .order('row_number', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, from + CHUNK - 1)
     if (error) throw error
-    out.push(...(data || []))
+    for (const r of data || []) {
+      const email = String(r.email || '').trim()
+      // The shared uploader already validated the row; the Resend path is
+      // stricter about the address itself, so re-check it here.
+      const emailOk = isValidEmail(email)
+      out.push({
+        id: r.id,
+        row_number: r.row_number,
+        sheet_row: r.sheet_row ?? r.row_number,
+        email: email || null,
+        normalized_email: (r.normalized_email || email).trim().toLowerCase() || null,
+        name: r.name,
+        fields: domainFields(r, keys),
+        is_valid: Boolean(r.is_valid) && emailOk,
+        errors: r.is_valid && !emailOk ? ['invalid_email'] : r.errors || [],
+      })
+    }
     if (!data || data.length < CHUNK) break
   }
   return out
@@ -559,9 +441,10 @@ async function loadRangeRecipients(userId, listId, range) {
 async function sheetRowBounds(listId) {
   const pick = async (ascending) => {
     const { data } = await supabase
-      .from('domain_recipients')
+      .from('recipients')
       .select('sheet_row')
       .eq('list_id', listId)
+      .not('sheet_row', 'is', null)
       .order('sheet_row', { ascending })
       .limit(1)
       .maybeSingle()
@@ -589,7 +472,7 @@ async function loadSheetHistory(userId, listId) {
   for (let from = 0; ; from += CHUNK) {
     const { data, error: sErr } = await supabase
       .from('domain_sends')
-      .select('recipient_id, status, recipient:domain_recipients(sheet_row)')
+      .select('recipient_id, status, recipient:recipients(sheet_row)')
       .in('campaign_id', ids)
       .in('status', ['sent', 'scheduled', 'sending'])
       .not('recipient_id', 'is', null)
@@ -621,16 +504,28 @@ async function loadOrderedTemplates(userId, templateIds) {
   }
   const unique = [...new Set(templateIds.map(String))]
   const { data, error } = await supabase
-    .from('domain_templates')
-    .select('id, name, subject, format, body')
+    .from('templates')
+    .select('*')
     .eq('user_id', userId)
     .in('id', unique)
   if (error) throw error
-  const byId = new Map((data || []).map((t) => [t.id, t]))
+  const byId = new Map((data || []).map((t) => [t.id, shapeTemplate(t)]))
   return templateIds.map((id, position) => {
     const t = byId.get(String(id))
     if (!t) throw new DomainError('One of the selected templates no longer exists.', 404)
-    return { ...t, position, required: requiredVariables(t.subject, t.body) }
+    if (!String(t.subject || '').trim()) throw new DomainError(`Template "${t.name}" has no subject line.`, 422)
+    if (!String(t.body || '').replace(/<[^>]*>/g, '').trim()) throw new DomainError(`Template "${t.name}" has an empty body.`, 422)
+    return {
+      id: t.id,
+      name: t.name,
+      subject: t.subject,
+      body: t.body,
+      // What Resend sends (text | html); rich templates go out as HTML.
+      format: t.send_format,
+      source_format: t.format,
+      position,
+      required: requiredVariables(t.subject, t.body),
+    }
   })
 }
 
@@ -643,7 +538,10 @@ async function loadOrderedTemplates(userId, templateIds) {
    being left out never shifts which template its neighbours get.
 
    → { decisions, planned, excluded, perTemplate }
-     decision.state: 'send' | 'suppressed' | 'already_sent' | 'missing' */
+     decision.state: 'send' | 'duplicate' | 'suppressed' | 'already_sent' | 'missing'
+
+   'duplicate': the same address appears earlier in the selection (a sheet
+   may repeat an address, or list it on two rows) — it is emailed once. */
 export function planSends(
   recipients,
   templates,
@@ -651,7 +549,8 @@ export function planSends(
 ) {
   const n = templates.length
   const decisions = []
-  const excluded = { suppressed: [], missing: [], alreadySent: [] }
+  const excluded = { suppressed: [], missing: [], alreadySent: [], duplicates: [] }
+  const seen = new Set()
   const perTemplate = templates.map((t) => ({ position: t.position, name: t.name, assigned: 0, sending: 0, missing: {} }))
 
   recipients.forEach((r, k) => {
@@ -661,6 +560,13 @@ export function planSends(
     slot.assigned++
     const prior = previously.get(r.id) || null
     const base = { recipient: r, position, previously: prior }
+
+    if (r.normalized_email && seen.has(r.normalized_email)) {
+      excluded.duplicates.push({ row: r.sheet_row, email: r.email })
+      decisions.push({ ...base, state: 'duplicate' })
+      return
+    }
+    if (r.normalized_email) seen.add(r.normalized_email)
 
     const reason = suppressed.get(r.normalized_email)
     if (reason) {
@@ -706,7 +612,7 @@ async function buildPlan(userId, input) {
 
   const [templates, inRange, bounds, history, suppressed] = await Promise.all([
     loadOrderedTemplates(userId, input.templateIds),
-    loadRangeRecipients(userId, list.id, range),
+    loadRangeRecipients(userId, list, range),
     sheetRowBounds(list.id),
     loadSheetHistory(userId, list.id),
     loadSuppressedSet(userId),
@@ -775,6 +681,7 @@ function planSummary({ list, range, skipPreviouslySent, templates, inRange, reci
       note:
         d.state === 'missing' ? `Missing ${d.missing.map((v) => `{{${v}}}`).join(', ')}` :
         d.state === 'suppressed' ? `Suppressed (${d.note})` :
+        d.state === 'duplicate' ? 'Same address as an earlier row — emailed once' :
         d.state === 'already_sent' ? (d.note === 'sent' ? 'Already emailed from this sheet' : 'Already queued in another campaign') :
         d.missing?.length ? `Sends with blank ${d.missing.map((v) => `{{${v}}}`).join(', ')}` :
         d.previously ? (d.previously === 'sent' ? 'Emailed before — sending again' : 'Also queued in another campaign') :
@@ -784,7 +691,7 @@ function planSummary({ list, range, skipPreviouslySent, templates, inRange, reci
 
   const sendRows = planned.map((d) => d.recipient.sheet_row)
   return {
-    list: { id: list.id, name: list.name, valid_rows: list.valid_rows, firstRow: bounds.first, lastRow: bounds.last },
+    list: { id: list.id, name: list.name, sheet_name: list.sheet_name || null, valid_rows: list.valid_rows, firstRow: bounds.first, lastRow: bounds.last },
     range: { from: range.from, to: range.to, label: describeRange(range) },
     skipPreviouslySent,
     missingPolicy,
@@ -801,6 +708,7 @@ function planSummary({ list, range, skipPreviouslySent, templates, inRange, reci
       willSend: planned.length,
       suppressed: excluded.suppressed.length,
       alreadySent: excluded.alreadySent.length,
+      duplicates: excluded.duplicates.length,
       missingVariables: excluded.missing.length,
       firstSendRow: sendRows.length ? sendRows[0] : null,
       lastSendRow: sendRows.length ? sendRows[sendRows.length - 1] : null,
@@ -851,7 +759,7 @@ export async function createDomainCampaign(userId, input = {}) {
   if (plan.missingPolicy === 'block' && plan.excluded.missing.length > 0) {
     throw new DomainError(
       `${plan.excluded.missing.length} recipient(s) are missing a value a template needs. ` +
-        'Fix the sheet, add a fallback like {{username | there}}, or choose to skip them.',
+        'Fix the sheet, add a fallback like {{first_name | there}}, or choose to skip them.',
       422,
       { code: 'missing_variables', summary }
     )
@@ -948,7 +856,7 @@ const CAMPAIGN_FILTERS = new Set(['all', 'scheduled', 'sending', 'paused', 'comp
 export async function listDomainCampaigns(userId, { filter = 'all', search = '', page = 1, pageSize = 25 } = {}) {
   let q = supabase
     .from('domain_campaigns')
-    .select('*, list:domain_lists(id,name)', { count: 'exact' })
+    .select('*, list:recipient_lists(id,name)', { count: 'exact' })
     .eq('user_id', userId)
   if (CAMPAIGN_FILTERS.has(filter) && filter !== 'all') q = q.eq('status', filter)
   const term = escapeLike(search)
@@ -962,7 +870,7 @@ export async function listDomainCampaigns(userId, { filter = 'all', search = '',
 async function getCampaignRow(userId, id) {
   const { data, error } = await supabase
     .from('domain_campaigns')
-    .select('*, list:domain_lists(id,name)')
+    .select('*, list:recipient_lists(id,name)')
     .eq('id', id)
     .eq('user_id', userId)
     .maybeSingle()

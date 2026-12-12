@@ -6,8 +6,10 @@
    case-insensitively; spaces and hyphens in a token are treated like
    underscores, so {{First Name}}, {{first_name}} and {{FIRST-NAME}} are one. */
 
-// {{ token }} — token is letters/numbers/space/underscore/hyphen.
-const TOKEN_RE = /\{\{\s*([\w\s-]+?)\s*\}\}/g
+// {{ token }} or {{ token | fallback }} — token is letters/numbers/space/
+// underscore/hyphen; the fallback (no braces) is used when the recipient has no
+// value. Same syntax as the domain sender, so one template works in both.
+const TOKEN_RE = /\{\{\s*([\w\s-]+?)\s*(?:\|\s*([^{}]*?)\s*)?\}\}/g
 
 export function normalizeToken(token) {
   return String(token || '')
@@ -67,6 +69,22 @@ export function buildContext(recipient = {}) {
   return ctx
 }
 
+/* Placeholders used WITHOUT a fallback somewhere — only those can be
+   "missing" for a recipient. */
+export function requiredVariables(...texts) {
+  const required = new Set()
+  for (const text of texts) {
+    if (!text) continue
+    for (const match of String(text).matchAll(TOKEN_RE)) {
+      if (match[2] === undefined) {
+        const key = normalizeToken(match[1])
+        if (key) required.add(key)
+      }
+    }
+  }
+  return [...required]
+}
+
 /* The token names a recipient row can actually fill — used to show the user
    which variables are available for a given list. */
 export function availableTokens(recipient = {}) {
@@ -79,9 +97,10 @@ export function availableTokens(recipient = {}) {
    - keepUnknown=false → drop unresolved tokens to '' (actual send) */
 export function renderText(text, context = {}, { keepUnknown = false } = {}) {
   if (!text) return ''
-  return String(text).replace(TOKEN_RE, (whole, raw) => {
+  return String(text).replace(TOKEN_RE, (whole, raw, fallback) => {
     const key = normalizeToken(raw)
     if (key in context) return context[key]
+    if (fallback !== undefined) return fallback
     return keepUnknown ? whole : ''
   })
 }
@@ -91,7 +110,9 @@ export function renderText(text, context = {}, { keepUnknown = false } = {}) {
 export function renderTemplate({ subject = '', body = '' }, recipient = {}, opts = {}) {
   const context = buildContext(recipient)
   const used = extractVariables(subject, body)
-  const missing = used.filter((t) => !(t in context))
+  // A placeholder with a fallback always renders, so it is never "missing".
+  const required = new Set(requiredVariables(subject, body))
+  const missing = used.filter((t) => required.has(t) && !(t in context))
   return {
     subject: renderText(subject, context, opts),
     body: renderText(body, context, opts),
