@@ -6,6 +6,7 @@ import { renderTemplate, requiredVariables, variableNames } from '../lib/domainT
 import { ISSUE_LABELS, domainFields, sheetFieldKeys, sheetTokens, isValidEmail, dedupeColumns, dedupeValue } from '../lib/domainRecipients.js'
 import { sendEmail, formatFrom, getDomainStatus, ResendError } from '../lib/resend.js'
 import { parseRowRange, describeRange } from '../lib/rowRange.js'
+import { loadVerifications, verificationStats, isFlagged, verifyReason } from './emailVerify.js'
 
 /* ─────────────────────────────────────────────────────────────
    Domain sender (Resend) — campaigns over the SHARED sheets and templates.
@@ -540,7 +541,11 @@ async function loadOrderedTemplates(userId, templateIds) {
    being left out never shifts which template its neighbours get.
 
    → { decisions, planned, excluded, perTemplate }
-     decision.state: 'send' | 'duplicate' | 'suppressed' | 'already_sent' | 'missing'
+     decision.state: 'send' | 'duplicate' | 'suppressed' | 'already_sent' | 'mailbox_invalid' | 'missing'
+
+   'mailbox_invalid': the email verifier said the address doesn't exist
+   (verified: email → verdict). Left out unless the admin ticked the row back
+   in (includeFlagged: Set of recipient ids) — then it sends, marked flagged.
 
    'duplicate': only when the admin chose a column to find duplicates by
    (dedupeBy): a row whose value in that column already appeared on an
@@ -550,11 +555,20 @@ async function loadOrderedTemplates(userId, templateIds) {
 export function planSends(
   recipients,
   templates,
-  { suppressed = new Map(), missingPolicy = 'block', previously = new Map(), skipPreviouslySent = false, dedupeBy = null } = {}
+  {
+    suppressed = new Map(),
+    missingPolicy = 'block',
+    previously = new Map(),
+    skipPreviouslySent = false,
+    dedupeBy = null,
+    verified = new Map(),
+    includeFlagged = new Set(),
+  } = {}
 ) {
   const n = templates.length
   const decisions = []
-  const excluded = { suppressed: [], missing: [], alreadySent: [], duplicates: [] }
+  const excluded = { suppressed: [], missing: [], alreadySent: [], duplicates: [], mailboxInvalid: [] }
+  let flaggedIncluded = 0
   const seen = new Map() // dedupe value → sheet row where it first appeared
   const perTemplate = templates.map((t) => ({ position: t.position, name: t.name, assigned: 0, sending: 0, missing: {} }))
 
@@ -588,6 +602,18 @@ export function planSends(
       return
     }
 
+    const verdict = verified.get(r.normalized_email)
+    if (verdict && isFlagged(verdict)) {
+      base.verify = verdict
+      if (!includeFlagged.has(String(r.id))) {
+        excluded.mailboxInvalid.push({ row: r.sheet_row, email: r.email, reason: verifyReason(verdict) })
+        decisions.push({ ...base, state: 'mailbox_invalid' })
+        return
+      }
+      base.flaggedIncluded = true
+      flaggedIncluded++
+    }
+
     const ctx = r.fields || {}
     const missing = t.required.filter((v) => String(ctx[v] ?? '').trim() === '')
     if (missing.length) {
@@ -604,7 +630,7 @@ export function planSends(
   })
 
   const planned = decisions.filter((d) => d.state === 'send')
-  return { decisions, planned, excluded, perTemplate }
+  return { decisions, planned, excluded, perTemplate, flaggedIncluded }
 }
 
 function normalizeMissingPolicy(v) {
@@ -641,14 +667,21 @@ async function buildPlan(userId, input) {
     throw new DomainError(`None of ${describeRange(range)} has a valid email address.`, 422)
   }
 
+  const emails = recipients.map((r) => r.normalized_email)
+  const { map: verified, available: verifyAvailable } = await loadVerifications(userId, emails)
+  const includeFlagged = new Set((Array.isArray(input.includeFlagged) ? input.includeFlagged : []).map(String))
+
   const plan = planSends(recipients, templates, {
     suppressed,
     missingPolicy,
     previously: history.byRecipient,
     skipPreviouslySent,
     dedupeBy,
+    verified,
+    includeFlagged,
   })
-  return { list, range, skipPreviouslySent, templates, inRange, recipients, bounds, history, missingPolicy, dedupe, dedupeOptions, ...plan }
+  const verification = verificationStats(emails, verified, verifyAvailable)
+  return { list, range, skipPreviouslySent, templates, inRange, recipients, bounds, history, missingPolicy, dedupe, dedupeOptions, verification, ...plan }
 }
 
 const SELECTION_CAP = 5000
@@ -659,7 +692,7 @@ function invalidReason(r) {
   return [...new Set(labels)].join('; ') || 'Invalid email address'
 }
 
-function planSummary({ list, range, skipPreviouslySent, templates, inRange, recipients, bounds, history, missingPolicy, dedupe, dedupeOptions, decisions, planned, excluded, perTemplate }) {
+function planSummary({ list, range, skipPreviouslySent, templates, inRange, recipients, bounds, history, missingPolicy, dedupe, dedupeOptions, verification, decisions, planned, excluded, perTemplate, flaggedIncluded = 0 }) {
   const byPosition = new Map(templates.map((t) => [t.position, t]))
 
   // First rows of the rotation, rendered, so the admin sees exactly who gets
@@ -697,6 +730,7 @@ function planSummary({ list, range, skipPreviouslySent, templates, inRange, reci
   function describeRow(r, d) {
     if (!d) {
       return {
+        id: r.id,
         row: r.sheet_row,
         email: r.email,
         name: r.name,
@@ -706,12 +740,18 @@ function planSummary({ list, range, skipPreviouslySent, templates, inRange, reci
       }
     }
     return {
+      id: r.id,
       row: r.sheet_row,
       email: r.email,
       name: r.name,
       position: d.position,
       state: d.state,
+      // Rows the email check said don't exist (left out, or ticked back in).
+      flagged: Boolean(d.verify),
+      verify: d.verify ? { status: d.verify.status, reason: verifyReason(d.verify) } : null,
       note:
+        d.state === 'mailbox_invalid' ? `Email check: ${verifyReason(d.verify)}` :
+        d.flaggedIncluded ? `Email check: ${verifyReason(d.verify)} — sending anyway (you ticked it)` :
         d.state === 'missing' ? `Missing ${d.missing.map((v) => `{{${v}}}`).join(', ')}` :
         d.state === 'suppressed' ? `Suppressed (${d.note})` :
         d.state === 'duplicate' ? `Same ${dupLabel} as row ${d.duplicateOf} — only that row is emailed` :
@@ -744,9 +784,12 @@ function planSummary({ list, range, skipPreviouslySent, templates, inRange, reci
       alreadySent: excluded.alreadySent.length,
       duplicates: excluded.duplicates.length,
       missingVariables: excluded.missing.length,
+      mailboxInvalid: excluded.mailboxInvalid.length,
+      flaggedIncluded,
       firstSendRow: sendRows.length ? sendRows[0] : null,
       lastSendRow: sendRows.length ? sendRows[sendRows.length - 1] : null,
     },
+    verification,
     perTemplate,
     rotation,
     selection: { rows: selection, total: inRange.length, truncated: selection.length < inRange.length },

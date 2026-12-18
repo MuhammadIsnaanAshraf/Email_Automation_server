@@ -7,6 +7,7 @@ import { getListForUser, getRecipients } from './lists.js'
 import { getTemplateForUser } from './templates.js'
 import { getValidAccessToken } from './connections.js'
 import { partitionSuppressed } from './suppressions.js'
+import { loadVerifications, verificationStats, isFlagged, verifyReason, normEmail } from './emailVerify.js'
 import { parseRowRange, hasRange, describeRange, applyRowRange } from '../lib/rowRange.js'
 import { ISSUE_LABELS } from '../lib/validateRecipients.js'
 
@@ -56,6 +57,13 @@ export async function createCampaign(userId, input = {}) {
   const range = parseRowRange(input.rowFrom, input.rowTo, (m) => new CampaignError(m, 422))
   const ranged = hasRange(range)
   const skipPreviouslySent = input.skipPreviouslySent === true
+  // Email-check filter: leave out rows the verifier marked invalid, except
+  // the ones the user ticked back in. Written only when used, so plain
+  // campaigns never depend on migration 20240204000000.
+  const verifyFilter = input.verifyFilter === true
+  const includeFlagged = Array.isArray(input.includeFlagged)
+    ? [...new Set(input.includeFlagged.map(String))].filter((id) => /^[0-9a-f-]{36}$/i.test(id)).slice(0, 50000)
+    : []
 
   // Reject a bad time before creating anything, so an unusable timestamp can't
   // leave a stray campaign behind. Also tells us whether this is a real booking
@@ -129,6 +137,7 @@ export async function createCampaign(userId, input = {}) {
       // these newer columns (20240129000000_gmail_row_ranges.sql).
       ...(ranged ? { row_from: range.from, row_to: range.to } : {}),
       ...(skipPreviouslySent ? { skip_previously_sent: true } : {}),
+      ...(verifyFilter ? { verify_filter: true, include_flagged_ids: includeFlagged } : {}),
     })
     .select()
     .single()
@@ -491,7 +500,14 @@ export async function scheduleCampaign(userId, campaignId, opts = {}) {
      This is a convenience, not the safeguard: a list uploaded after an address
      was suppressed, or an address suppressed tomorrow by a bounce that hasn't
      arrived yet, is still caught by the queue. */
-  const { mailable: recipients, suppressed } = await partitionSuppressed(userId, allRecipients)
+  const { mailable, suppressed } = await partitionSuppressed(userId, allRecipients)
+  let recipients = mailable
+  // Rows the email check said don't exist — only for campaigns that asked.
+  if (campaign.verify_filter) {
+    const keep = new Set((campaign.include_flagged_ids || []).map(String))
+    const { map } = await loadVerifications(userId, recipients.map((r) => r.email))
+    recipients = recipients.filter((r) => keep.has(String(r.id)) || !isFlagged(map.get(normEmail(r.email))))
+  }
   // The user approved a specific number of emails on screen. If anything
   // changed since (an address was suppressed, another campaign took rows),
   // stop before booking a different set than the one they saw.
@@ -670,6 +686,7 @@ export async function preflightCampaign(userId, input = {}) {
   if (!list) throw new CampaignError('Recipient list not found.', 404)
   const range = parseRowRange(input.rowFrom, input.rowTo, (m) => new CampaignError(m, 422))
   const skipPreviouslySent = input.skipPreviouslySent === true
+  const includeFlagged = new Set((Array.isArray(input.includeFlagged) ? input.includeFlagged : []).map(String))
 
   const inRange = []
   for (let from = 0; ; from += HISTORY_CHUNK) {
@@ -709,16 +726,25 @@ export async function preflightCampaign(userId, input = {}) {
   const candidates = skipPreviouslySent ? valid.filter((r) => !history.byRecipient.has(r.id)) : valid
   const { suppressed } = await partitionSuppressed(userId, candidates)
   const suppressedById = new Map(suppressed.map((r) => [r.id, r.suppressionReason]))
+  const { map: verified, available: verifyAvailable } = await loadVerifications(userId, valid.map((r) => r.email))
 
   const rowOf = (r) => r.sheet_row ?? r.row_number
   const selection = inRange.map((r) => {
-    const base = { row: rowOf(r), email: r.email, name: r.name }
+    const base = { id: r.id, row: rowOf(r), email: r.email, name: r.name }
     if (!r.is_valid) return { ...base, state: 'invalid', note: ISSUE_LABELS[r.errors?.[0]] || 'Invalid email' }
     const prior = history.byRecipient.get(r.id)
     if (prior && skipPreviouslySent) {
       return { ...base, state: 'already_sent', note: prior === 'sent' ? 'Already emailed from this list' : 'Already queued in another campaign' }
     }
     if (suppressedById.has(r.id)) return { ...base, state: 'suppressed', note: `Suppressed (${suppressedById.get(r.id)})` }
+    const verdict = verified.get(normEmail(r.email))
+    if (isFlagged(verdict)) {
+      const flag = { flagged: true, verify: { status: verdict.status, reason: verifyReason(verdict) } }
+      if (!includeFlagged.has(String(r.id))) {
+        return { ...base, ...flag, state: 'mailbox_invalid', note: `Email check: ${verifyReason(verdict)}` }
+      }
+      return { ...base, ...flag, state: 'send', note: `Email check: ${verifyReason(verdict)} — sending anyway (you ticked it)` }
+    }
     return {
       ...base,
       state: 'send',
@@ -743,11 +769,19 @@ export async function preflightCampaign(userId, input = {}) {
       invalid: inRange.length - valid.length,
       alreadySent: selection.filter((r) => r.state === 'already_sent').length,
       suppressed: selection.filter((r) => r.state === 'suppressed').length,
+      mailboxInvalid: selection.filter((r) => r.state === 'mailbox_invalid').length,
+      flaggedIncluded: sending.filter((r) => r.flagged).length,
       willSend: sending.length,
       firstSendRow: sending.length ? sending[0].row : null,
       lastSendRow: sending.length ? sending[sending.length - 1].row : null,
     },
-    selection: { rows: selection.slice(0, SELECTION_CAP), total: selection.length, truncated: selection.length > SELECTION_CAP },
+    verification: verificationStats(valid.map((r) => r.email), verified, verifyAvailable),
+    // Every row that won't be emailed is listed; only sending rows are capped.
+    selection: (() => {
+      let shown = 0
+      const rows = selection.filter((r) => r.state !== 'send' || shown++ < SELECTION_CAP)
+      return { rows, total: selection.length, truncated: rows.length < selection.length }
+    })(),
   }
 }
 

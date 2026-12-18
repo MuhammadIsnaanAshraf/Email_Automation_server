@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { env } from '../config/env.js'
 import { supabase } from './supabase.js'
+import { directKind, isDirectConfigured, runDirect, HarvestExhausted, HarvestRequestError } from './harvestDirect.js'
 
 /* Apify client with pools of API tokens.
 
@@ -9,6 +10,7 @@ import { supabase } from './supabase.js'
                                         recruiters, agency → HR pipeline
      companies  APIFY_COMPANY_TOKENS  — company search (company → people flow)
      people     APIFY_PEOPLE_TOKENS   — people at those companies (same flow)
+     verify     APIFY_VERIFY_TOKENS   — email (mailbox) verifier before a campaign
    The companies / people pools carry a spending cap per key
    (APIFY_KEY_BUDGET_USD, default 4.5): see "Budget" below.
 
@@ -53,18 +55,19 @@ export function fingerprint(token) {
 
 /* ── Pools ─────────────────────────────────────────────────── */
 
-export const POOLS = ['default', 'companies', 'people']
+export const POOLS = ['default', 'companies', 'people', 'verify']
 
 function poolConfig(name = 'default') {
   if (name === 'companies') return { name, tokens: env.apify.companyTokens, budgetUsd: env.apify.keyBudgetUsd }
   if (name === 'people') return { name, tokens: env.apify.peopleTokens, budgetUsd: env.apify.keyBudgetUsd }
+  if (name === 'verify') return { name, tokens: env.emailVerify.tokens, budgetUsd: null }
   return { name: 'default', tokens: env.leads.apifyTokens, budgetUsd: null }
 }
 
 /* The capped pool a key belongs to (capped pools win if a key is listed in
    several), or the default pool. */
 function poolOfFingerprint(fp) {
-  for (const name of ['companies', 'people', 'default']) {
+  for (const name of ['companies', 'people', 'verify', 'default']) {
     const cfg = poolConfig(name)
     if (cfg.tokens.some((t) => fingerprint(t) === fp)) return cfg
   }
@@ -385,7 +388,17 @@ export async function runToCompletion(actorId, input, { resume = null, onStart, 
     if (!current) {
       const body = await input()
       if (!body) return last
-      const started = await startRun(body, { skip: burned, actorId, pool: cfg.name })
+      let started
+      try {
+        started = await startRun(body, { skip: burned, actorId, pool: cfg.name })
+      } catch (err) {
+        // Every Apify key is out of credit: HarvestAPI's own actors can carry
+        // on against HarvestAPI directly (lib/harvestDirect.js).
+        if (err instanceof PoolExhaustedError && directKind(actorId) && isDirectConfigured()) {
+          return runDirectFallback(actorId, body, { onStart, onItems, maxItems })
+        }
+        throw err
+      }
       current = { fingerprint: started.fingerprint, runId: started.runId }
       if (onStart) await onStart(current)
     }
@@ -413,6 +426,25 @@ export async function runToCompletion(actorId, input, { resume = null, onStart, 
     }
     burned.add(current.fingerprint)
     current = null
+  }
+}
+
+/* Same contract as an Apify run: items go to onItems, returns { status }.
+   Errors come back as the Apify kinds callers already handle. */
+async function runDirectFallback(actorId, body, { onStart, onItems, maxItems }) {
+  console.warn(`[apify] all keys exhausted for ${actorId}; using HarvestAPI directly`)
+  // No Apify run to resume after a restart: the caller then starts over from
+  // its own progress (last page / count) instead of waiting on an old run.
+  if (onStart) await onStart({ fingerprint: 'harvestapi-direct', runId: null })
+  try {
+    await runDirect(actorId, body, { onItems, maxItems })
+    return { status: 'SUCCEEDED', statusMessage: '' }
+  } catch (err) {
+    if (err instanceof HarvestExhausted) throw new PoolExhaustedError('Apify and HarvestAPI keys are all out of credit')
+    if (err instanceof HarvestRequestError) {
+      throw new ApifyError(`harvestapi: ${err.message}`, { kind: err.status === 400 ? 'fatal' : 'retry', status: err.status })
+    }
+    throw err
   }
 }
 

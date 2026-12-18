@@ -27,11 +27,20 @@ export async function saveConnection(userId, tokens) {
   }
   if (tokens.refresh_token) {
     row.refresh_token = encrypt(tokens.refresh_token)
+    // When Google issued it: while the OAuth app is in Testing mode the token
+    // dies after 7 days, and the send-alert function reminds on day 6.
+    row.refresh_token_at = new Date().toISOString()
   }
 
-  const { error } = await supabase
+  let { error } = await supabase
     .from('google_connections')
     .upsert(row, { onConflict: 'user_id' })
+  // Before migration 20240205000000_alert_hub.sql runs the column is missing:
+  // save the connection without it rather than fail the Gmail sign-in.
+  if (error && row.refresh_token_at && /refresh_token_at/.test(`${error.message} ${error.details ?? ''}`)) {
+    delete row.refresh_token_at
+    ;({ error } = await supabase.from('google_connections').upsert(row, { onConflict: 'user_id' }))
+  }
     console.log("🚀 ~ saveConnection ~ error:", error)
   if (error) throw error
 }

@@ -103,6 +103,27 @@ export const env = {
     keyBudgetUsd: Math.max(0.5, Number(process.env.APIFY_KEY_BUDGET_USD) || 4.5),
   },
 
+  harvest: {
+    // HarvestAPI keys (https://harvestapi.io), comma-separated, tried in
+    // order. Used ONLY when every Apify key for a HarvestAPI actor is out of
+    // credit (lib/harvestDirect.js). Empty = no fallback.
+    keys: (process.env.HARVESTAPI_KEYS || process.env.HARVESTAPI_KEY || '')
+      .split(',').map((t) => t.trim()).filter(Boolean),
+  },
+
+  emailVerify: {
+    // Separate Apify key(s) for the mailbox verifier, tried in order.
+    tokens: (process.env.APIFY_VERIFY_TOKENS || process.env.APIFY_VERIFY_TOKEN || '')
+      .split(',').map((t) => t.trim()).filter(Boolean),
+    actorId: process.env.APIFY_VERIFY_ACTOR_ID || 'j4YDbwiXnPFzYeF5w',
+    // Addresses per actor run (progress is saved after each batch).
+    batchSize: Math.max(10, Math.min(Number(process.env.EMAIL_VERIFY_BATCH) || 500, 5000)),
+    // Most addresses one job may check (one campaign selection).
+    maxPerJob: Math.max(1, Math.min(Number(process.env.EMAIL_VERIFY_MAX_PER_JOB) || 10000, 50000)),
+    // A cached result older than this is checked again when asked.
+    cacheDays: Math.max(1, Number(process.env.EMAIL_VERIFY_CACHE_DAYS) || 30),
+  },
+
   companySearch: {
     // Step 1: LinkedIn company search (keyword + location + size + industry).
     actorId: process.env.APIFY_COMPANY_SEARCH_ACTOR_ID || 'harvestapi~linkedin-company-search',

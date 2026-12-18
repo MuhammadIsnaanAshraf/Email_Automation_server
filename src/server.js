@@ -38,6 +38,8 @@ import { resumeRunningPipelines } from './services/agencyPipeline.js'
 import companySearchRoutes from './routes/companySearch.js'
 import domainRoutes from './routes/domain.js'
 import placementRoutes from './routes/placement.js'
+import emailVerifyRoutes from './routes/emailVerify.js'
+import { resumeVerifyJobs } from './services/emailVerify.js'
 import { resumePlacementTests } from './services/placement.js'
 import { resumeRunningSearches as resumeCompanySearches } from './services/companySearch.js'
 
@@ -89,6 +91,7 @@ app.use('/agency-pipeline', agencyPipelineRoutes)
 app.use('/company-search', companySearchRoutes)
 app.use('/agency', agencyRoutes)
 app.use('/placement', placementRoutes)
+app.use('/email-verify', emailVerifyRoutes)
 
 app.use((err, _req, res, _next) => {
   console.error('[error]', err)
@@ -107,4 +110,5 @@ app.listen(env.port, () => {
   resumeCompanySearches()
   // Inbox placement tests: finish sends and keep checking seed inboxes.
   resumePlacementTests().catch((err) => console.error('[placement] resume failed:', err))
+  resumeVerifyJobs().catch((err) => console.error('[verify] resume failed:', err))
 })
